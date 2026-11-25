@@ -28,10 +28,10 @@ report field) or returned to ``winemu`` for the signature/hook paths.
 Observation contract
 --------------------
 * Every observation is a JSON-safe ``dict`` with a ``kind`` and
-  ``schema_version=SCHEMA_VERSION``.
+  ``schema_version=MESSAGE_LOOP_SCHEMA_VERSION``.
 * The message-loop sequence keeps at most ``MAX_SEQUENCE_ENTRIES`` compact
   records on the emulator instance (``_fx010_message_loop_tail``); ACL and
-  pointer probes are bounded (``MAX_ACL_BYTES``, ``MAX_PROBE_BYTES``).
+  pointer probes are bounded (``MAX_ACL_BYTES``, ``MESSAGE_LOOP_MAX_PROBE_BYTES``).
 * Unknown inputs produce explicit fields (``available=False``, ``readable=False``,
   ``null_pointer=True``, ``None``) rather than guesses.
 * No sample SHA/address/family branches, no environment variables, no
@@ -61,7 +61,7 @@ from speakeasy.winenv.defs.windows import user32 as u32defs
 
 logger = logging.getLogger(__name__)
 
-SCHEMA_VERSION = 1
+MESSAGE_LOOP_SCHEMA_VERSION = 1
 MESSAGE_OBSERVATION_KIND = "message_loop_diagnostic"
 PREDICATE_OBSERVATION_KIND = "signature_predicate_diagnostic"
 
@@ -69,9 +69,9 @@ PREDICATE_OBSERVATION_KIND = "signature_predicate_diagnostic"
 MERGE_KEY = "message_loop_trace"
 
 MAX_SEQUENCE_ENTRIES = 8
-MAX_PROBE_BYTES = 32
+MESSAGE_LOOP_MAX_PROBE_BYTES = 32
 MAX_ACL_BYTES = 8
-MAX_TEXT_CHARS = 256
+MESSAGE_LOOP_MAX_TEXT_CHARS = 256
 
 KNOWN_LIMITATION_VALID_ACL_TRUE = "valid_acl_true_requires_handler_semantics"
 
@@ -109,7 +109,7 @@ def _bounded_text(value: Any) -> str | None:
         text = text.encode("utf-8", errors="replace").decode("utf-8", errors="replace")
     except Exception:
         return None
-    return text[:MAX_TEXT_CHARS]
+    return text[:MESSAGE_LOOP_MAX_TEXT_CHARS]
 
 
 def _safe_attr(obj: Any, name: str) -> Any:
@@ -138,13 +138,13 @@ def _pointer_size(emu: Any) -> int:
         return 0
 
 
-def _safe_read(emu: Any, address: Any, size: int = MAX_PROBE_BYTES) -> dict[str, Any]:
+def _safe_read(emu: Any, address: Any, size: int = MESSAGE_LOOP_MAX_PROBE_BYTES) -> dict[str, Any]:
     """Best-effort bounded memory read; failures become explicit fields."""
     address_int = _int_value(address)
     if address_int is None or address_int < 0 or size <= 0:
         return {"available": False, "error": "invalid_address"}
     try:
-        data = bytes(emu.mem_read(address_int, min(size, MAX_PROBE_BYTES)))
+        data = bytes(emu.mem_read(address_int, min(size, MESSAGE_LOOP_MAX_PROBE_BYTES)))
     except Exception as exc:
         return {"available": False, "error": type(exc).__name__}
     return {"available": True, "error": None, "bytes": data}
@@ -219,7 +219,7 @@ def _message_view(emu: Any, lp_msg: Any) -> dict[str, Any]:
     if pointer is None or pointer <= 0:
         view["error"] = "null_pointer"
         return view
-    probe = _safe_read(emu, pointer, MAX_PROBE_BYTES)
+    probe = _safe_read(emu, pointer, MESSAGE_LOOP_MAX_PROBE_BYTES)
     if not probe["available"]:
         view["error"] = probe["error"]
         return view
@@ -384,7 +384,7 @@ def message_observation(
     queue_state = _message_queue_state(emu)
     observation: dict[str, Any] = {
         "kind": MESSAGE_OBSERVATION_KIND,
-        "schema_version": SCHEMA_VERSION,
+        "schema_version": MESSAGE_LOOP_SCHEMA_VERSION,
         "api": name,
         "domain": "gui_message_loop",
         "handler_family": "GetMessage" if is_get_message else "DispatchMessage",
@@ -500,7 +500,7 @@ def signature_predicate_observation(
     return_int = _int_value(return_value)
     observation: dict[str, Any] = {
         "kind": PREDICATE_OBSERVATION_KIND,
-        "schema_version": SCHEMA_VERSION,
+        "schema_version": MESSAGE_LOOP_SCHEMA_VERSION,
         "api": f"{_bounded_text(dll)}.{_bounded_text(name)}",
         "domain": "advapi32_predicate_bool",
         "emulated_from_signature": True,
@@ -604,12 +604,12 @@ def _log_observation(observation: dict[str, Any]) -> None:
 __all__ = [
     "KNOWN_LIMITATION_VALID_ACL_TRUE",
     "MAX_ACL_BYTES",
-    "MAX_PROBE_BYTES",
+    "MESSAGE_LOOP_MAX_PROBE_BYTES",
     "MAX_SEQUENCE_ENTRIES",
     "MERGE_KEY",
     "MESSAGE_OBSERVATION_KIND",
     "PREDICATE_OBSERVATION_KIND",
-    "SCHEMA_VERSION",
+    "MESSAGE_LOOP_SCHEMA_VERSION",
     "attach",
     "attach_handler_observation",
     "hex_value",
