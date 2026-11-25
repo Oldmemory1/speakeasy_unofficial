@@ -48,6 +48,7 @@ from speakeasy.windows import (
     handle_semantics,
     hardware_breakpoints,
     mapped_imports,
+    message_loop_diagnostics,
     module_trace_diagnostics,
     objman,
     seh,
@@ -5139,6 +5140,7 @@ class WindowsEmulator(BinaryEmulator):
         values = sig.values_from_slots(argv, ptr_size)
         args = sigfmt.get_call_args(sig, ptr_size, self._render_signature_args(sig, argv), argv)
 
+        last_error_before = self.get_last_error()
         rv = self._default_return_for_signature(sig)
         logger.debug(
             "%s: no handler for %s; emulating from %s signature (%d params, %s, argc=%d)",
@@ -5157,6 +5159,20 @@ class WindowsEmulator(BinaryEmulator):
         # an explicit observation (arguments, return value, module table). Other
         # signature-emulated APIs return None and report as before.
         observation = module_trace_diagnostics.signature_call_observation(self, dll, name, sig, argv, rv, call_pc)
+        # FX-010 diagnostics: a signature-emulated predicate BOOL (IsValidAcl)
+        # gets a read-only argument/return/LastError observation. The two sets
+        # of APIs are disjoint; the merge helper keeps either field set intact.
+        predicate_observation = message_loop_diagnostics.signature_predicate_observation(
+            self,
+            dll,
+            name,
+            sig,
+            argv,
+            rv,
+            call_pc,
+            last_error_before=last_error_before,
+        )
+        observation = message_loop_diagnostics.merge_observations(observation, predicate_observation)
         event_context = {"func_name": imp_api, "_api_observation": observation} if observation is not None else None
 
         ret = self.get_ret_address()
@@ -5363,6 +5379,14 @@ class WindowsEmulator(BinaryEmulator):
             guest_callbacks.transfer(self, rv.context)
             rv = None
 
+        # FX-010 diagnostics: record the read-only GUI message-loop evidence
+        # (MSG, queue/idle counters, run-ending flag, sequence) after the
+        # handler resolved its result. Reporting only; the return value, the
+        # control flow and the run termination are unchanged.
+        message_loop_diagnostics.attach_handler_observation(
+            self, ctx, imp_api, argv, rv, call_pc=call.call_pc
+        )
+
         ret = self.get_ret_address()
         pc = self.get_pc()
         frame.result = rv
@@ -5445,6 +5469,7 @@ class WindowsEmulator(BinaryEmulator):
         argv = self.get_func_argv(conv, argc)
         call.frame.argc = argc
         call.frame.convention = conv
+        last_error_before = self.get_last_error()
 
         orig = None
         if sig is not None:
@@ -5490,6 +5515,19 @@ class WindowsEmulator(BinaryEmulator):
         )
         if frame_observation is not None and dispatch_provenance_diagnostics.is_traced_api(call.api_name):
             observation = dispatch_provenance_diagnostics.merge_observation(observation, frame_observation)
+        # FX-010 diagnostics: the same wildcard-hook path carries IsValidAcl in
+        # the sample pipeline; record its predicate-BOOL evidence here too.
+        predicate_observation = message_loop_diagnostics.signature_predicate_observation(
+            self,
+            call.dll,
+            call.name,
+            sig,
+            argv,
+            rv,
+            call.call_pc,
+            last_error_before=last_error_before,
+        )
+        observation = message_loop_diagnostics.merge_observations(observation, predicate_observation)
         event_context = (
             {"func_name": call.api_name, "_api_observation": observation} if observation is not None else None
         )
