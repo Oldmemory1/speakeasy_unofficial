@@ -504,6 +504,56 @@ class FuncSig:
         return values
 
 
+def describe_signature(sig: FuncSig, ptr_size: int) -> dict:
+    """
+    Describe one declaration as JSON-safe evidence (FX-007 diagnostic).
+
+    The result gives the argument names, type codes and widths that the handler
+    and signature emulation use. It reads the signature only; it does not change
+    a lookup or a call.
+
+    Args:
+        sig: The declaration to describe.
+        ptr_size: Pointer size of the emulated architecture (4 for x86, 8 for x64).
+
+    Returns:
+        A dict with the declaration's calling convention, parameters, widths and
+        return type. Unknown type codes keep their code and get a pointer-sized
+        width, as ``ParamSig.size`` defines.
+    """
+    parameters = []
+    for param in sig.params:
+        size = param.size(ptr_size)
+        parameters.append(
+            {
+                "name": param.name,
+                "code": param.code,
+                "kind": param.kind,
+                "bits": size * 8,
+                "slots": param.slots(ptr_size),
+                "is_in": param.is_in,
+                "is_out": param.is_out,
+                "is_optional": param.is_optional,
+            }
+        )
+    return {
+        "name": sig.name,
+        "dll": sig.dll,
+        "calling_convention": sig.conv,
+        "variadic": sig.variadic,
+        "skip": sig.skip,
+        "source": sig.source,
+        "pointer_size": ptr_size,
+        "parameters": parameters,
+        "returns": {
+            "code": sig.ret,
+            "kind": sig.ret_kind,
+            "bits": ParamSig("", sig.ret).size(ptr_size) * 8,
+        },
+        "slot_count": sig.slot_count(ptr_size),
+    }
+
+
 # ``read_uint(addr, size)`` reads a little-endian unsigned integer from emulated
 # memory, or returns None if the address is unmapped.
 ReadUInt = Callable[[int, int], "int | None"]
@@ -834,6 +884,68 @@ class SignatureDatabase:
             if sig is not None:
                 return sig
         return None
+
+    def explain_lookup(self, dll: str, func: str, arch: str) -> dict:
+        """
+        Describe a signature lookup as JSON-safe evidence (FX-007 diagnostic).
+
+        This is the read-only counterpart of :meth:`lookup`: it reports, for each
+        source in order, whether the source declares ``dll!func`` and the
+        declaration's parameter/return widths. ``lookup`` itself is unchanged and
+        still returns the first source's declaration.
+
+        The diagnostic is used to explain API call sites that have no handler:
+        for example ``pncrt!malloc`` has no declaration, so the emulator's stub
+        (return 1) is the only emulation. A source lookup failure is recorded as
+        ``error`` instead of propagating.
+
+        Args:
+            dll: Imported DLL name, as the guest imports it.
+            func: Imported function name or ordinal spelling.
+            arch: ``"x86"`` or ``"x64"``.
+
+        Returns:
+            A dict with ``found``, the first ``matched_source`` and its
+            ``signature``, plus every source's result. Widths use the pointer
+            size of ``arch``. A missing declaration gives ``found=False`` and
+            ``signature=None`` rather than a guess.
+        """
+        ptr_size = 8 if arch == ARCH_X64 else 4
+        result: dict[str, object] = {
+            "dll": dll,
+            "function": func,
+            "arch": arch,
+            "normalized_dll": normalize_dll(dll),
+            "pointer_size": ptr_size,
+            "found": False,
+            "matched_source": None,
+            "signature": None,
+            "sources": [],
+        }
+        sources: list[dict[str, object]] = []
+        for source in self.sources:
+            entry: dict[str, object] = {
+                "source": getattr(source, "name", type(source).__name__),
+                "found": False,
+                "signature": None,
+            }
+            try:
+                sig = source.lookup(dll, func, arch)
+            except Exception as exc:  # a diagnostic must not raise to its caller
+                logger.debug("signature explain failed for %s!%s", dll, func, exc_info=True)
+                entry["error"] = type(exc).__name__
+            else:
+                if sig is not None:
+                    described = describe_signature(sig, ptr_size)
+                    entry["found"] = True
+                    entry["signature"] = described
+                    if result["matched_source"] is None:
+                        result["matched_source"] = entry["source"]
+                        result["signature"] = described
+                        result["found"] = True
+            sources.append(entry)
+        result["sources"] = sources
+        return result
 
     def get_functions(self, dll: str, arch: str) -> dict[str, FuncSig]:
         """

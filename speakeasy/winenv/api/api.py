@@ -2,9 +2,12 @@
 
 from __future__ import annotations
 
+import json
 import logging
+import math
 import re
 import struct
+import sys
 from collections.abc import Callable, Generator
 from typing import TYPE_CHECKING, Any, TypeVar
 
@@ -16,7 +19,7 @@ from speakeasy.profiler import Run
 from speakeasy.profiler_events import ApiArg, ApiArgType, EventType
 from speakeasy.report import RunType
 from speakeasy.struct import EmuStruct
-from speakeasy.windows import api_name_resolution_diagnostics, guest_callbacks
+from speakeasy.windows import api_diagnostics, api_name_resolution_diagnostics, guest_callbacks
 from speakeasy.windows.guest_callbacks import GuestCall
 from speakeasy.winenv.api import sigdb, sigfmt
 from speakeasy.winenv.codepage import decode_ansi, encode_ansi
@@ -824,3 +827,448 @@ class ApiHandler:
                     out.append((fmt + "s") % text)
         out.append(string[pos:])
         return "".join(out)
+
+
+# ---------------------------------------------------------------------------
+# FX-007 CRT ABI diagnostics
+# ---------------------------------------------------------------------------
+#
+# Read-only evidence for four CRT/ABI gaps that the local diagnostic FX covers:
+# PEB.ProcessHeap initialization (msvcrt initializer tables), the _ftol x87
+# calling contract, the pncrt!malloc handler/signature resolution, and the
+# ntohs/htons/memset parameter widths. The helpers only read emulator state and
+# return JSON-safe dicts. They never change a handler result, memory permission,
+# exception dispatch, control flow or a default budget, and every failure is
+# swallowed after a debug log so instrumentation cannot alter emulation.
+
+CRT_ABI_DIAGNOSTIC_KIND = "crt_abi_diagnostic"
+CRT_ABI_DIAGNOSTIC_SCHEMA_VERSION = 1
+MAX_DIAGNOSTIC_READ = 16
+
+_ARCH_NAMES = {_arch.ARCH_X86: "x86", _arch.ARCH_AMD64: "x64"}
+
+
+def _diagnostic_int(value: Any) -> int | None:
+    """Return an integer (including bool) unchanged, else ``None``."""
+    if isinstance(value, bool):
+        return int(value)
+    if isinstance(value, int):
+        return value
+    return None
+
+
+def _diagnostic_hex(value: Any) -> str | None:
+    """Render an integer as a hex string, else ``None``."""
+    number = _diagnostic_int(value)
+    return None if number is None else f"0x{number:x}"
+
+
+def _safe_emu_call(emu: Any, name: str, *args: Any) -> Any:
+    """Call an emulator method for evidence; failures become ``None``."""
+    method = getattr(emu, name, None)
+    if not callable(method):
+        return None
+    try:
+        return method(*args)
+    except Exception:
+        logger.debug("crt abi diagnostic: %s unavailable", name, exc_info=True)
+        return None
+
+
+def _read_guest_value(emu: Any, address: Any, size: int) -> dict[str, Any]:
+    """Read one bounded guest integer, or describe why it is unavailable."""
+    address_int = _diagnostic_int(address)
+    if address_int is None or address_int < 0 or not 0 < size <= MAX_DIAGNOSTIC_READ:
+        return {"available": False, "error": "invalid_address"}
+    reader = getattr(emu, "mem_read", None)
+    if not callable(reader):
+        return {"available": False, "error": "no_memory_reader"}
+    try:
+        value = int.from_bytes(bytes(reader(address_int, size)), "little")
+    except Exception as exc:
+        logger.debug("crt abi diagnostic: read failed at 0x%x", address_int, exc_info=True)
+        return {"available": False, "error": type(exc).__name__}
+    return {"available": True, "value": f"0x{value:x}", "size": size}
+
+
+def mapping_snapshot(emu: Any, address: Any) -> dict[str, Any]:
+    """Describe the emulator mapping that contains ``address`` (read-only)."""
+    address_int = _diagnostic_int(address)
+    try:
+        return api_diagnostics.address_map_info(emu, address_int)
+    except Exception:
+        logger.debug("crt abi diagnostic: mapping lookup failed", exc_info=True)
+        return {"mapped": False, "address": _diagnostic_hex(address_int), "error": "lookup_failed"}
+
+
+def process_heap_snapshot(emu: Any) -> dict[str, Any]:
+    """
+    Read the PEB.ProcessHeap chain that the SIM-07 sample walks.
+
+    On x86 the guest reads ``fs:[0x30]`` (TEB.Self -> PEB), then
+    ``[PEB + 0x18]`` (PEB.ProcessHeap) and ``[ProcessHeap + 0xC]``. The snapshot
+    reports the PEB address, the field offset from the emulator's own PEB
+    layout, the typed and raw field values, the mapping and the bounded
+    ``[ProcessHeap + 0xC]`` dword. A NULL or unreadable field is explicit; no
+    value is guessed. Read-only and exception-safe.
+    """
+    snapshot: dict[str, Any] = {
+        "available": False,
+        "reason": None,
+        "peb_source": None,
+        "peb_address": None,
+        "peb_mapping": None,
+        "process_heap": None,
+        "process_heap_field_offset": None,
+        "process_heap_object_value": None,
+        "process_heap_memory_value": {"available": False, "error": "not_read"},
+        "process_heap_mapping": None,
+        "process_heap_plus_0xc": {"available": False, "reason": "not_read"},
+        "teb": {"available": False, "reason": "not_read"},
+    }
+    try:
+        process = _safe_emu_call(emu, "get_current_process")
+        if process is None:
+            process = getattr(emu, "curr_process", None)
+        peb = getattr(process, "peb", None) if process is not None else None
+        if peb is None:
+            snapshot["reason"] = "no_current_process_peb"
+            return snapshot
+        snapshot["available"] = True
+        snapshot["peb_source"] = "current_process.peb"
+
+        peb_address = _diagnostic_int(getattr(peb, "address", None))
+        snapshot["peb_address"] = _diagnostic_hex(peb_address)
+        if peb_address is not None:
+            snapshot["peb_mapping"] = mapping_snapshot(emu, peb_address)
+
+        peb_object = getattr(peb, "object", None)
+        process_heap_object = None
+        field_offset = None
+        if peb_object is not None:
+            process_heap_object = _diagnostic_int(getattr(peb_object, "ProcessHeap", None))
+            get_cstruct = getattr(peb_object, "get_cstruct", None)
+            if callable(get_cstruct):
+                try:
+                    field = getattr(get_cstruct(), "ProcessHeap", None)
+                except Exception:
+                    logger.debug("crt abi diagnostic: PEB field offset unavailable", exc_info=True)
+                    field = None
+                field_offset = _diagnostic_int(getattr(field, "offset", None))
+        snapshot["process_heap_field_offset"] = _diagnostic_hex(field_offset)
+        snapshot["process_heap_object_value"] = _diagnostic_hex(process_heap_object)
+
+        process_heap = process_heap_object
+        if peb_address is not None and field_offset is not None:
+            raw_read = _read_guest_value(emu, peb_address + field_offset, _pointer_size(emu))
+            snapshot["process_heap_memory_value"] = raw_read
+            if process_heap is None and raw_read["available"]:
+                process_heap = int(raw_read["value"], 16)
+        snapshot["process_heap"] = _diagnostic_hex(process_heap)
+
+        if process_heap is not None:
+            snapshot["process_heap_mapping"] = mapping_snapshot(emu, process_heap)
+            if process_heap:
+                plus_c_address = process_heap + 0xC
+                plus_c_read = _read_guest_value(emu, plus_c_address, 4)
+                snapshot["process_heap_plus_0xc"] = {
+                    "available": plus_c_read["available"],
+                    "address": f"0x{plus_c_address:x}",
+                    "read": plus_c_read,
+                    "mapping": mapping_snapshot(emu, plus_c_address),
+                }
+            else:
+                snapshot["process_heap_plus_0xc"] = {
+                    "available": False,
+                    "reason": "null_process_heap",
+                }
+
+        thread = getattr(emu, "curr_thread", None)
+        teb = getattr(thread, "teb", None) if thread is not None else None
+        if teb is not None:
+            teb_object = getattr(teb, "object", None)
+            snapshot["teb"] = {
+                "available": True,
+                "address": _diagnostic_hex(getattr(teb, "address", None)),
+                "self": _diagnostic_hex(getattr(teb_object, "Self", None)),
+                "process_environment_block": _diagnostic_hex(
+                    getattr(teb_object, "ProcessEnvironmentBlock", None)
+                ),
+            }
+        else:
+            snapshot["teb"] = {"available": False, "reason": "no_current_thread_teb"}
+    except Exception:
+        logger.debug("crt abi diagnostic: process heap snapshot failed", exc_info=True)
+        snapshot["reason"] = "diagnostic_error"
+    return snapshot
+
+
+def _pointer_size(emu: Any) -> int:
+    """Get the emulator pointer size for evidence reads, or 0 when unavailable."""
+    size = _diagnostic_int(_safe_emu_call(emu, "get_ptr_size"))
+    return size if size in (4, 8) else 0
+
+
+def _fp80_to_double(mantissa: int, sign_exponent: int) -> float:
+    """Convert an x87 80-bit register value to a Python float (read-only copy)."""
+    sign = -1.0 if sign_exponent & 0x8000 else 1.0
+    exponent = sign_exponent & 0x7FFF
+    if exponent == 0x7FFF:
+        return math.nan if mantissa & ((1 << 63) - 1) else sign * math.inf
+    try:
+        return sign * math.ldexp(mantissa, exponent - 16383 - 63)
+    except OverflowError:
+        return sign * math.inf
+
+
+def x87_st0_snapshot(emu: Any) -> dict[str, Any]:
+    """
+    Peek at x87 ST0 without popping it.
+
+    The handler contract for x86 ``_ftol`` takes its double from ST0, so the
+    diagnostic reports the current top-of-stack register value and its IEEE 754
+    bits. The x87 status word and tag word are not modified; this is a read.
+    """
+    snapshot: dict[str, Any] = {"available": False, "reason": None}
+    try:
+        fpsw = _diagnostic_int(_safe_emu_call(emu, "reg_read", _arch.X86_REG_FPSW))
+        if fpsw is None:
+            snapshot["reason"] = "fpsw_unavailable"
+            return snapshot
+        top = (fpsw >> 11) & 7
+        raw = _safe_emu_call(emu, "reg_read", _arch.X86_REG_FP0 + top)
+        if not isinstance(raw, (tuple, list)) or len(raw) != 2:
+            snapshot["reason"] = "st0_unavailable"
+            return snapshot
+        mantissa = _diagnostic_int(raw[0])
+        sign_exponent = _diagnostic_int(raw[1])
+        if mantissa is None or sign_exponent is None:
+            snapshot["reason"] = "st0_unavailable"
+            return snapshot
+        value = _fp80_to_double(mantissa, sign_exponent)
+        bits = struct.unpack("<Q", struct.pack("<d", value))[0]
+        snapshot.update(
+            {
+                "available": True,
+                "fpsw": f"0x{fpsw:x}",
+                "top": top,
+                "mantissa": f"0x{mantissa:x}",
+                "sign_exponent": f"0x{sign_exponent & 0xFFFF:x}",
+                "double_bits": f"0x{bits:x}",
+                "value": repr(value),
+                "is_nan": math.isnan(value),
+                "is_infinite": math.isinf(value),
+            }
+        )
+    except Exception:
+        logger.debug("crt abi diagnostic: x87 ST0 snapshot failed", exc_info=True)
+        snapshot["reason"] = "diagnostic_error"
+    return snapshot
+
+
+def _register_value(emu: Any, name: str) -> int | None:
+    """Read a named general register for evidence, or ``None``."""
+    constant = _arch.REG_LOOKUP.get(name)
+    if constant is None:
+        return None
+    return _diagnostic_int(_safe_emu_call(emu, "reg_read", constant))
+
+
+def handler_signature_snapshot(emu: Any, ctx: Any, argc: int) -> dict[str, Any]:
+    """
+    Describe the signature declaration of the called handler, if any.
+
+    The API name in ``ctx.func_name`` ("dll.api") selects the lookup. The
+    declaration's argument widths explain what the handler is allowed to read;
+    a missing declaration (the CRT handlers in this FX are not in the bundled
+    database) is reported as unavailable rather than assumed.
+    """
+    func_name = _context_func_name(ctx)
+    module, _, function = func_name.rpartition(".")
+    snapshot: dict[str, Any] = {
+        "available": False,
+        "requested_api": func_name or None,
+        "module": module or None,
+        "function": function or func_name or None,
+        "declared_argc": argc,
+        "reason": None,
+        "signature": None,
+    }
+    if not module:
+        snapshot["reason"] = "no_module_qualifier"
+        return snapshot
+    sig = _safe_emu_call(emu, "get_handler_signature", module, function, argc)
+    if sig is None:
+        snapshot["reason"] = "no_signature_for_argc"
+        return snapshot
+    pointer_size = _pointer_size(emu) or 4
+    snapshot["available"] = True
+    snapshot["signature"] = sigdb.describe_signature(sig, pointer_size)
+    snapshot.update(snapshot["signature"])
+    return snapshot
+
+
+def _crt_abi_base(emu: Any, ctx: Any, diagnostic: str) -> dict[str, Any]:
+    """Build the common fields of one FX-007 observation."""
+    architecture = _safe_emu_call(emu, "get_arch")
+    return {
+        "kind": CRT_ABI_DIAGNOSTIC_KIND,
+        "schema_version": CRT_ABI_DIAGNOSTIC_SCHEMA_VERSION,
+        "api": _context_func_name(ctx) or None,
+        "diagnostic": diagnostic,
+        "architecture": _ARCH_NAMES.get(architecture),
+        "pointer_size": _pointer_size(emu) or None,
+        "process_heap": process_heap_snapshot(emu),
+    }
+
+
+def observe_initializer_table(emu: Any, ctx: Any, argv: Any) -> dict[str, Any]:
+    """Describe an ``_initterm``/``_initterm_e`` call and the PEB heap chain."""
+    observation = _crt_abi_base(emu, ctx, "initializer_table")
+    raw = list(argv or ())
+    pfbegin = _diagnostic_int(raw[0]) if len(raw) > 0 else None
+    pfend = _diagnostic_int(raw[1]) if len(raw) > 1 else None
+    pointer_size = _pointer_size(emu)
+    entry_count = None
+    if pointer_size and pfbegin is not None and pfend is not None and pfend >= pfbegin:
+        entry_count = (pfend - pfbegin) // pointer_size
+    first_entry = {"available": False, "error": "empty_or_invalid_table"}
+    if entry_count and pfbegin is not None:
+        first_entry = _read_guest_value(emu, pfbegin, pointer_size)
+    observation["initializer_table"] = {
+        "pfbegin": _diagnostic_hex(pfbegin),
+        "pfend": _diagnostic_hex(pfend),
+        "entry_size": pointer_size or None,
+        "entry_count": entry_count,
+        "table_mapping": mapping_snapshot(emu, pfbegin) if pfbegin is not None else None,
+        "first_entry": first_entry,
+    }
+    return observation
+
+
+def observe_ftol(emu: Any, ctx: Any, argv: Any) -> dict[str, Any]:
+    """Describe the ``_ftol`` stack argument and x87 ST0 input (read-only)."""
+    observation = _crt_abi_base(emu, ctx, "ftol_abi")
+    raw = list(argv or ())
+    stack_argument = _diagnostic_int(raw[0]) if raw else None
+    pointer_size = _pointer_size(emu)
+    register_name = {4: "eax", 8: "rax"}.get(pointer_size)
+    observation["ftol_abi"] = {
+        "declared_argc": 1,
+        "calling_convention": "cdecl",
+        "stack_arguments": [_diagnostic_hex(value) for value in raw],
+        "stack_argument": _diagnostic_hex(stack_argument),
+        "stack_argument_conversion": stack_argument,
+        "x87_st0": x87_st0_snapshot(emu),
+        "stack_pointer": _diagnostic_hex(_safe_emu_call(emu, "get_stack_ptr")),
+        "return_address": _diagnostic_hex(_safe_emu_call(emu, "get_ret_address")),
+        "machine_register": (
+            {"name": register_name, "value": _diagnostic_hex(_register_value(emu, register_name))}
+            if register_name
+            else None
+        ),
+        "contract": "x86 _ftol reads the double from x87 ST0 and has no stack parameter",
+    }
+    observation["signature"] = handler_signature_snapshot(emu, ctx, 1)
+    return observation
+
+
+def observe_memset(emu: Any, ctx: Any, argv: Any) -> dict[str, Any]:
+    """Describe the ``memset`` destination, fill byte and count width."""
+    observation = _crt_abi_base(emu, ctx, "memset_arguments")
+    raw = list(argv or ())
+    dest = _diagnostic_int(raw[0]) if len(raw) > 0 else None
+    value = _diagnostic_int(raw[1]) if len(raw) > 1 else None
+    count = _diagnostic_int(raw[2]) if len(raw) > 2 else None
+    pointer_size = _pointer_size(emu)
+    observation["memset_arguments"] = {
+        "dest": _diagnostic_hex(dest),
+        "value": _diagnostic_hex(value),
+        "count": _diagnostic_hex(count),
+        "fill_byte": _diagnostic_hex(value & 0xFF) if value is not None else None,
+        "count_slot_bits": (pointer_size * 8) or None,
+        "count_fits_index": None if count is None else count <= sys.maxsize,
+        "count_overflows_index": None if count is None else count > sys.maxsize,
+        "dest_mapping": mapping_snapshot(emu, dest) if dest is not None else None,
+    }
+    observation["signature"] = handler_signature_snapshot(emu, ctx, 3)
+    return observation
+
+
+def observe_malloc(emu: Any, ctx: Any, argv: Any, return_value: Any) -> dict[str, Any]:
+    """Describe a ``malloc`` request and whether the returned block is mapped."""
+    observation = _crt_abi_base(emu, ctx, "malloc_result")
+    raw = list(argv or ())
+    size = _diagnostic_int(raw[0]) if raw else None
+    returned = _diagnostic_int(return_value)
+    mapping = mapping_snapshot(emu, returned) if returned is not None else None
+    if returned in (None, 0):
+        status = "null"
+    elif isinstance(mapping, dict) and mapping.get("mapped"):
+        status = "mapped"
+    else:
+        status = "unmapped_nonzero"
+    observation["malloc_result"] = {
+        "requested_size": _diagnostic_hex(size),
+        "size_slot_bits": (_pointer_size(emu) * 8) or None,
+        "heap": "HeapAlloc",
+        "return_value": _diagnostic_hex(returned),
+        "returned_status": status,
+        "returned_mapping": mapping,
+    }
+    observation["signature"] = handler_signature_snapshot(emu, ctx, 1)
+    return observation
+
+
+def observe_byte_order(emu: Any, ctx: Any, argv: Any, return_value: Any) -> dict[str, Any]:
+    """Describe the 16-bit parameter width of ``ntohs``/``htons``."""
+    observation = _crt_abi_base(emu, ctx, "byte_order")
+    raw = list(argv or ())
+    value = _diagnostic_int(raw[0]) if raw else None
+    pointer_size = _pointer_size(emu)
+    observation["byte_order"] = {
+        "raw_value": _diagnostic_hex(value),
+        "raw_slot_bits": (pointer_size * 8) or None,
+        "parameter_width_bits": 16,
+        "low16": _diagnostic_hex(value & 0xFFFF) if value is not None else None,
+        "truncated": None if value is None else (value & ~0xFFFF) != 0,
+        "return_value": _diagnostic_hex(return_value),
+        "windows_contract": "u_short parameter; the network value is the low 16 bits",
+    }
+    observation["signature"] = handler_signature_snapshot(emu, ctx, 1)
+    return observation
+
+
+def attach_crt_abi_diagnostic(ctx: Any, builder: Callable[[], dict[str, Any] | None]) -> None:
+    """
+    Attach one FX-007 observation without affecting handler behaviour.
+
+    The builder runs lazily. Any failure (including a non-JSON-serializable
+    payload) is logged at debug level and discarded, so the instrumentation can
+    never change a handler's return value, memory accesses or control flow. On
+    success the observation is stored in ``ctx["_api_observation"]``, the
+    existing channel that reaches ``ApiEvent.observation`` and
+    ``ErrorInfo.diagnostics["api_observation"]``. The shared ``NO_CONTEXT``
+    instance is never written.
+    """
+    if ctx is NO_CONTEXT or not isinstance(ctx, dict) or not callable(builder):
+        return
+    try:
+        observation = builder()
+    except Exception:
+        logger.debug("crt abi diagnostic: observation builder failed", exc_info=True)
+        return
+    if not isinstance(observation, dict):
+        return
+    try:
+        ctx["_api_observation"] = observation
+        if logger.isEnabledFor(logging.INFO):
+            try:
+                logger.info(
+                    "crt-abi-diagnostic %s",
+                    json.dumps(observation, ensure_ascii=False, sort_keys=True),
+                )
+            except Exception:
+                logger.debug("crt abi diagnostic: observation not JSON-serializable", exc_info=True)
+    except Exception:
+        logger.debug("crt abi diagnostic: observation attachment failed", exc_info=True)

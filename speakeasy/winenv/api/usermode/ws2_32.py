@@ -192,6 +192,9 @@ class Ws2_32(api.ApiHandler):
         (hostshort,) = argv
 
         netshort = htons(hostshort & 0xFFFF)
+        # FX-007 diagnostic: record the raw slot, the low 16 bits and the u16
+        # signature width. Evidence only; the returned value is unchanged.
+        api.attach_crt_abi_diagnostic(ctx, lambda: api.observe_byte_order(emu, ctx, argv, netshort))
 
         return netshort
 
@@ -204,7 +207,12 @@ class Ws2_32(api.ApiHandler):
         """
         (netshort,) = argv
 
-        return ntohs(netshort & 0xFFFF)
+        resolved = ntohs(netshort & 0xFFFF)
+        # FX-007 diagnostic: record the raw slot, the low 16 bits and the u16
+        # signature width. Evidence only; the returned value is unchanged.
+        api.attach_crt_abi_diagnostic(ctx, lambda: api.observe_byte_order(emu, ctx, argv, resolved))
+
+        return resolved
 
     @apihook("ntohl", argc=1, ordinal=14)
     def ntohl(self, emu: "Win32Emulator", argv: list[int], ctx: api.ApiContext = api.NO_CONTEXT):

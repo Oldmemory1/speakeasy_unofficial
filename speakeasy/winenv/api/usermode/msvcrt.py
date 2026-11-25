@@ -882,6 +882,9 @@ class Msvcrt(api.ApiHandler):
         );
         """
         pfbegin, pfend = argv
+        # FX-007 diagnostic: record the initializer range and the PEB.ProcessHeap
+        # chain this DLL entry context runs under. Evidence only.
+        api.attach_crt_abi_diagnostic(ctx, lambda: api.observe_initializer_table(emu, ctx, argv))
         return self._call_initializers(pfbegin, pfend, stop_on_error=True)
 
     @apihook("_initterm", argc=2, conv=e_arch.CALL_CONV_CDECL)
@@ -893,6 +896,9 @@ class Msvcrt(api.ApiHandler):
         );
         """
         pfbegin, pfend = argv
+        # FX-007 diagnostic: the SIM-07 sample reaches this handler right before
+        # its PEB.ProcessHeap walk; record the range and heap chain. Evidence only.
+        api.attach_crt_abi_diagnostic(ctx, lambda: api.observe_initializer_table(emu, ctx, argv))
         return self._call_initializers(pfbegin, pfend, stop_on_error=False)
 
     def _call_initializers(self, pfbegin, pfend, stop_on_error):
@@ -1798,6 +1804,10 @@ class Msvcrt(api.ApiHandler):
             size_t count
         );
         """
+        # FX-007 diagnostic: record the raw destination, fill byte and count so
+        # an over-wide size is explainable. Evidence only; the fill below is
+        # unchanged (including the existing Python conversion error).
+        api.attach_crt_abi_diagnostic(ctx, lambda: api.observe_memset(emu, ctx, argv))
         dest, c, count = argv
 
         data = bytes([c & 0xFF]) * count
@@ -2829,6 +2839,9 @@ class Msvcrt(api.ApiHandler):
         (size,) = argv
 
         chunk = self.heap_alloc(size, heap="HeapAlloc")
+        # FX-007 diagnostic: record the requested size and whether the returned
+        # block is mapped. Evidence only; the returned chunk is unchanged.
+        api.attach_crt_abi_diagnostic(ctx, lambda: api.observe_malloc(emu, ctx, argv, chunk))
         return chunk
 
     @apihook("_malloc_crt", argc=1, conv=e_arch.CALL_CONV_CDECL)
@@ -3957,6 +3970,10 @@ class Msvcrt(api.ApiHandler):
             double number
         );
         """
+        # FX-007 diagnostic: record the x87 ST0 value, the stack slot the handler
+        # actually reads, and the call provenance. Evidence only; the return
+        # value below is unchanged.
+        api.attach_crt_abi_diagnostic(ctx, lambda: api.observe_ftol(emu, ctx, argv))
         (number,) = argv
         return int(number)
 
