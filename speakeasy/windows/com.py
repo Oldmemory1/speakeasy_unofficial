@@ -3,7 +3,8 @@
 from __future__ import annotations
 
 import ctypes
-from typing import TYPE_CHECKING
+from collections.abc import Iterable
+from typing import TYPE_CHECKING, Any
 
 import speakeasy.winenv.defs.windows.com as comdefs
 from speakeasy.errors import Win32EmuError
@@ -20,6 +21,70 @@ class COM:
         super().__init__()
         self.interfaces: dict[str, comdefs.ComInterface] = {}
         self.config: SpeakeasyConfig = config
+
+    def describe_interface_slots(
+        self,
+        emu: Any,
+        interface_address: int,
+        methods: Iterable[tuple[str, int]],
+    ) -> dict[str, Any]:
+        """
+        Read the vtable slots of a mapped interface back from guest memory.
+
+        This is a read-only diagnostic: it does not allocate, write or change
+        the interface.  It exists so a handler can report which method slots a
+        guest call such as ``ppMalloc->lpVtbl->Free`` would reach.
+
+        Args:
+            emu: User-mode emulator whose memory is read.
+            interface_address: Guest address of the mapped vtable (the
+                ``ComInterface.address`` returned by ``get_interface``).
+            methods: ``(method_name, byte_offset)`` pairs, such as
+                ``("Release", 2 * ptr_size)``.
+
+        Returns:
+            ``{"interface_address", "pointer_size", "methods": {name: slot}}``
+            where each slot has ``offset``, ``offset_value``, ``address``,
+            ``slot`` (``available``/``value``/``error``) and ``nonzero``.
+            Unknown or unreadable slots are reported as unavailable.
+        """
+        ptr_size = int(emu.get_ptr_size())
+        interface_display = (
+            f"0x{interface_address:x}"
+            if isinstance(interface_address, int) and interface_address
+            else None
+        )
+        result: dict[str, Any] = {
+            "interface_address": interface_display,
+            "pointer_size": ptr_size,
+            "methods": {},
+        }
+        for name, offset in methods:
+            entry: dict[str, Any] = {
+                "offset": f"0x{offset:x}",
+                "offset_value": int(offset),
+                "address": None,
+                "slot": {"available": False, "value": None, "error": None},
+                "nonzero": None,
+            }
+            if isinstance(interface_address, int) and interface_address > 0:
+                address = interface_address + int(offset)
+                entry["address"] = f"0x{address:x}"
+                try:
+                    raw = emu.mem_read(address, ptr_size)
+                except Exception as exc:
+                    entry["slot"]["error"] = type(exc).__name__
+                else:
+                    value = int.from_bytes(raw, "little")
+                    entry["slot"] = {
+                        "available": True,
+                        "value": f"0x{value:x}",
+                        "error": None,
+                        "nonzero": bool(value),
+                    }
+                    entry["nonzero"] = bool(value)
+            result["methods"][name] = entry
+        return result
 
     def get_method_callback(self, emu, iface_name, method_name):
         """

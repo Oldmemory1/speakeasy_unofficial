@@ -23,6 +23,7 @@ from speakeasy.windows import (
     dispatch_provenance_diagnostics,
     fileman,
     module_trace_diagnostics,
+    object_state_diagnostics,
     objman,
     page_trace_diagnostics,
     seh,
@@ -3963,25 +3964,68 @@ class Kernel32(ExceptionApis, api.ApiHandler):
         """
         (lpCriticalSection,) = argv
         state = self._read_critical_section(emu, lpCriticalSection)
+        tid = self._current_thread_id(emu)
         if state is None:
+            # FX-008 diagnostics: report an unreadable/null CRITICAL_SECTION.
+            # Read-only; the existing silent return below is unchanged.
+            object_state_diagnostics.attach_observation(
+                ctx,
+                lambda: object_state_diagnostics.critical_section_observation(
+                    emu,
+                    address=lpCriticalSection,
+                    before_state=None,
+                    after_state=None,
+                    requesting_thread_id=tid,
+                    outcome="unreadable",
+                ),
+            )
             return
 
-        tid = self._current_thread_id(emu)
+        before = dict(state)
         if state["lock_count"] == CRITICAL_SECTION_UNLOCKED:
             state["owning_thread"] = tid
             state["recursion_count"] = 1
             state["lock_count"] = 0
+            outcome = "acquired"
         elif state["owning_thread"] == tid:
             state["recursion_count"] += 1
             state["lock_count"] += 1
+            outcome = "reentrant"
         else:
+            # FX-008 diagnostics: keep the pre-state evidence when the existing
+            # cross-thread branch raises. The exception and its message are
+            # unchanged.
+            object_state_diagnostics.attach_observation(
+                ctx,
+                lambda: object_state_diagnostics.critical_section_observation(
+                    emu,
+                    address=lpCriticalSection,
+                    before_state=before,
+                    after_state=None,
+                    requesting_thread_id=tid,
+                    outcome="cross_thread_blocked",
+                ),
+            )
             # A single-step emulator cannot block the current thread until the
             # owner releases. Never grant mutual exclusion silently.
             raise ApiEmuError(
                 "EnterCriticalSection cannot block on a lock owned by another "
                 "thread in the emulator"
             )
-        self._write_critical_section(emu, lpCriticalSection, state)
+        written = self._write_critical_section(emu, lpCriticalSection, state)
+        # FX-008 diagnostics: report the owner/recursion transition. Read-only;
+        # the guest write above and the handler result are unchanged.
+        object_state_diagnostics.attach_observation(
+            ctx,
+            lambda: object_state_diagnostics.critical_section_observation(
+                emu,
+                address=lpCriticalSection,
+                before_state=before,
+                after_state=state if written else before,
+                requesting_thread_id=tid,
+                outcome=outcome,
+            ),
+        )
 
     @apihook("TryEnterCriticalSection", argc=1)
     def TryEnterCriticalSection(self, emu: "Win32Emulator", argv: list[int], ctx: api.ApiContext = api.NO_CONTEXT):
@@ -6124,6 +6168,13 @@ class Kernel32(ExceptionApis, api.ApiHandler):
         );
         """
         (lpCriticalSection,) = argv
+        # FX-008 diagnostics: report the TEB.ExceptionList and the registered
+        # SEH records the guest sees at this last API. Read-only; the existing
+        # zeroing write below is unchanged.
+        object_state_diagnostics.attach_observation(
+            ctx,
+            lambda: object_state_diagnostics.teb_exception_list_observation(emu),
+        )
         self._write_critical_section(
             emu,
             lpCriticalSection,

@@ -10,6 +10,7 @@ import speakeasy.winenv.defs.windows.windows as windefs
 from speakeasy.errors import FileSystemEmuError
 from speakeasy.profiler_events import EventType
 from speakeasy.struct import EmuStruct
+from speakeasy.windows import object_state_diagnostics
 from speakeasy.winenv.defs.windows import com as comdefs
 
 from .. import api
@@ -376,12 +377,37 @@ class Shell32(api.ApiHandler):
         """
         (ppMalloc,) = argv
 
+        ptr_size = emu.get_ptr_size()
+        interface = None
+        pv = 0
         if ppMalloc:
-            ci = emu.com.get_interface(emu, emu.get_ptr_size(), "IMalloc")
-            pv = self.mem_alloc(emu.get_ptr_size(), tag="emu.COM.pv_IMalloc")
-            self.write_ptr(pv, ci.address)
+            interface = emu.com.get_interface(emu, ptr_size, "IMalloc")
+            pv = self.mem_alloc(ptr_size, tag="emu.COM.pv_IMalloc")
+            self.write_ptr(pv, interface.address)
             self.write_ptr(ppMalloc, pv)
         rv = windefs.S_OK
+        # FX-008 diagnostics: report the written interface pointer and the
+        # IMalloc Release (+2 words) / Free (+5 words) vtable slots. The
+        # observation is read-only; the handler return value is unchanged.
+        object_state_diagnostics.attach_observation(
+            ctx,
+            lambda: object_state_diagnostics.shgetmalloc_observation(
+                emu,
+                pp_malloc=ppMalloc,
+                interface_pointer=pv if interface is not None else None,
+                interface_address=interface.address if interface is not None else None,
+                vtable=(
+                    emu.com.describe_interface_slots(
+                        emu,
+                        interface.address,
+                        (("Release", 2 * ptr_size), ("Free", 5 * ptr_size)),
+                    )["methods"]
+                    if interface is not None
+                    else None
+                ),
+                ptr_size=ptr_size,
+            ),
+        )
         return rv
 
     @apihook("CommandLineToArgv", argc=2)

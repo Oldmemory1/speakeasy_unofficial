@@ -6,7 +6,14 @@ from typing import TYPE_CHECKING, Any
 
 import speakeasy.winenv.arch as _arch
 import speakeasy.winenv.defs.windows.user32 as u32defs
-from speakeasy.windows import api_diagnostics, guest_callbacks, objman, sessman, window_placement
+from speakeasy.windows import (
+    api_diagnostics,
+    guest_callbacks,
+    object_state_diagnostics,
+    objman,
+    sessman,
+    window_placement,
+)
 from speakeasy.windows.guest_callbacks import GuestCall
 from speakeasy.windows.gui_messages import QueuedWindowMessage
 from speakeasy.windows.window_state import (
@@ -918,6 +925,13 @@ class User32(api.ApiHandler):
         );
         """
         (hWnd,) = argv
+        # FX-008 diagnostics: report the hWnd -> window object -> window class
+        # -> wclass lookup. Read-only; the branches and return values below are
+        # unchanged.
+        object_state_diagnostics.attach_observation(
+            ctx,
+            lambda: object_state_diagnostics.window_object_observation(emu, self.sessman, hWnd),
+        )
         window = self.sessman.get_window(hWnd)
         if not window:
             emu.set_last_error(windefs.ERROR_INVALID_WINDOW_HANDLE)
