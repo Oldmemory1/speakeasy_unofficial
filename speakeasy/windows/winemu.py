@@ -4771,7 +4771,15 @@ class WindowsEmulator(BinaryEmulator):
                     "schema_version": api_trace_diagnostics.SCHEMA_VERSION,
                 }
             diagnostics["dispatch_provenance"] = payload
-            marker = dispatch_provenance_diagnostics.summary_marker(snapshot)
+            # The human-readable marker is only appended when this error has the
+            # FX-006 signal (a guest exception offer or a traced API). Unrelated
+            # error summaries keep their exact pre-FX-006 text; the structured
+            # diagnostics above are always attached.
+            last_api = snapshot.get("last_api") or {}
+            traced = dispatch_provenance_diagnostics.is_traced_api(last_api.get("api"))
+            marker = None
+            if traced or snapshot.get("last_exception") is not None:
+                marker = dispatch_provenance_diagnostics.summary_marker(snapshot)
             if marker:
                 summary = f"{summary}; {marker}"
         except Exception:
