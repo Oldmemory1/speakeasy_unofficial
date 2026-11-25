@@ -2,6 +2,7 @@
 
 import inspect
 import io
+import json
 import logging
 import multiprocessing.synchronize
 import ntpath
@@ -42,6 +43,7 @@ from speakeasy.windows import (
     api_trace_diagnostics,
     bool_semantics,
     cpu_exceptions,
+    dispatch_provenance_diagnostics,
     guest_callbacks,
     handle_semantics,
     hardware_breakpoints,
@@ -789,6 +791,8 @@ class WindowsEmulator(BinaryEmulator):
         self.global_data: dict[Any, Any] = {}
         self._api_trace_tail: list[dict[str, Any]] = []
         self._last_api_trace: dict[str, Any] | None = None
+        # FX-006 diagnostics: read-only dispatch/stack provenance of the current run.
+        self._dispatch_provenance = dispatch_provenance_diagnostics.DispatchProvenanceRecorder()
         self.curr_exception_code: int = 0
         self._pending_cpu_exception: cpu_exceptions.CpuException | None = None
         self.restart_curr_run: bool = False
@@ -1361,6 +1365,9 @@ class WindowsEmulator(BinaryEmulator):
         # error report never cites an API call from a previous run.
         self._api_trace_tail = []
         self._last_api_trace = None
+        # FX-006 diagnostics: the API/exception records are per run; the entry
+        # frame history is kept so a report can cite the frame of its own run.
+        self._dispatch_provenance.reset_run()
         self.curr_mod = self.get_module_from_addr(run.start_addr)
         if self.profiler:
             self.profiler.add_run(run)
@@ -1418,6 +1425,15 @@ class WindowsEmulator(BinaryEmulator):
             # A top-level EXE starts with the Windows loader entry registers.
             self.apply_process_entry_context(run.entry_context)
             self.set_thread_entry_context(self.get_current_thread(), run.entry_context)
+        # FX-006 diagnostics: snapshot the entry stack (ESP/EBP, mapping bounds,
+        # commit/guard state and the [esp+0x24] probe). Read-only; a diagnostic
+        # failure must not affect the run.
+        try:
+            self._dispatch_provenance.record_entry_frame(
+                dispatch_provenance_diagnostics.entry_frame_observation(self, run)
+            )
+        except Exception:
+            logger.debug("dispatch diagnostic: entry frame record failed", exc_info=True)
         return run
 
     def get_run_return_address(self, run: Run) -> int:
@@ -4736,6 +4752,31 @@ class WindowsEmulator(BinaryEmulator):
             logger.debug("api trace diagnostic: error diagnostics failed", exc_info=True)
             diagnostics = None
 
+        # FX-006 diagnostics: attach the dispatch/stack provenance snapshot and
+        # the fault-time module/callback provenance. A diagnostic failure must
+        # not affect the error report or dispatch.
+        try:
+            snapshot = self._dispatch_provenance.snapshot()
+            payload = dict(snapshot)
+            payload["fault_provenance"] = dispatch_provenance_diagnostics.fault_provenance(
+                self,
+                pc=pc,
+                address=address,
+                access_type=access_type,
+                description=desc,
+            )
+            if not isinstance(diagnostics, dict):
+                diagnostics = {
+                    "kind": api_trace_diagnostics.PROVENANCE_KIND,
+                    "schema_version": api_trace_diagnostics.SCHEMA_VERSION,
+                }
+            diagnostics["dispatch_provenance"] = payload
+            marker = dispatch_provenance_diagnostics.summary_marker(snapshot)
+            if marker:
+                summary = f"{summary}; {marker}"
+        except Exception:
+            logger.debug("dispatch diagnostic: error diagnostics failed", exc_info=True)
+
         logger.error(
             "0x%x: %s: Caught error: %s\n  summary: %s\n  instr: %s\n  regs: %s",
             pc,
@@ -5111,6 +5152,23 @@ class WindowsEmulator(BinaryEmulator):
         event_context = {"func_name": imp_api, "_api_observation": observation} if observation is not None else None
 
         ret = self.get_ret_address()
+        # FX-006 diagnostics: record the ABI/stack frame of the signature call.
+        frame_observation = self._record_call_frame(
+            api_name=imp_api,
+            argc=argc,
+            conv=conv,
+            argv=argv,
+            entry_sp=self.get_stack_ptr(),
+            return_address=ret,
+            call_pc=call_pc,
+            handler_result=rv,
+        )
+        if frame_observation is not None and dispatch_provenance_diagnostics.is_traced_api(imp_api):
+            if event_context is None:
+                event_context = {"func_name": imp_api}
+            event_context["_api_observation"] = dispatch_provenance_diagnostics.merge_observation(
+                event_context.get("_api_observation"), frame_observation
+            )
         self.log_api(
             call_pc,
             imp_api,
@@ -5210,19 +5268,24 @@ class WindowsEmulator(BinaryEmulator):
         )
         impl = self.resolve_api_implementation(dll, name)
         api_name = call.api_name
-        match impl:
-            case api_resolution.HandlerImplementation():
-                api_name = f"{dll}.{impl.name}"
-                if not self._handle_api_with_handler(call, impl):
-                    return
-            case api_resolution.UserHookImplementation():
-                self._handle_api_hook(call, impl.hooks)
-            case api_resolution.SignatureImplementation():
-                self._handle_api_from_signature(dll, name, impl.sig, call.call_pc)
-            case api_resolution.StubImplementation():
-                self._handle_api_stub(call)
-            case api_resolution.UnsupportedImplementation():
-                self._handle_unsupported_api(call)
+        try:
+            match impl:
+                case api_resolution.HandlerImplementation():
+                    api_name = f"{dll}.{impl.name}"
+                    if not self._handle_api_with_handler(call, impl):
+                        return
+                case api_resolution.UserHookImplementation():
+                    self._handle_api_hook(call, impl.hooks)
+                case api_resolution.SignatureImplementation():
+                    self._handle_api_from_signature(dll, name, impl.sig, call.call_pc)
+                case api_resolution.StubImplementation():
+                    self._handle_api_stub(call)
+                case api_resolution.UnsupportedImplementation():
+                    self._handle_unsupported_api(call)
+        finally:
+            # FX-006 diagnostics: compare the post-dispatch SP/PC with the ABI
+            # of the call. Purely observational.
+            self._record_api_return(call)
         self._check_api_limit(call.run, api_name)
 
     def _handle_api_with_handler(self, call: _ApiCallState, impl: api_resolution.HandlerImplementation) -> bool:
@@ -5300,6 +5363,23 @@ class WindowsEmulator(BinaryEmulator):
         # The return address is in memory that VirtualAlloc or ZwAllocateVirtualMemory allocated.
         if mm and mm.tag and any(name in mm.tag.lower() for name in ("virtualalloc", "allocatevirtualmemory")):
             self._fire_dyn_code_hooks(ret)
+
+        # FX-006 diagnostics: record the ABI/stack frame of the call and attach
+        # it to the report observation of the APIs named by the work order.
+        frame_observation = self._record_call_frame(
+            api_name=imp_api,
+            argc=impl.argc,
+            conv=impl.conv,
+            argv=argv,
+            entry_sp=call.sp,
+            return_address=call.return_address,
+            call_pc=call.call_pc,
+            handler_result=rv,
+        )
+        if frame_observation is not None and dispatch_provenance_diagnostics.is_traced_api(imp_api):
+            ctx["_api_observation"] = dispatch_provenance_diagnostics.merge_observation(
+                ctx.get("_api_observation"), frame_observation
+            )
 
         self.log_api(
             call.call_pc,
@@ -5389,6 +5469,19 @@ class WindowsEmulator(BinaryEmulator):
         observation = module_trace_diagnostics.signature_call_observation(
             self, call.dll, call.name, sig, argv, rv, call.call_pc
         )
+        # FX-006 diagnostics: the wildcard-hook path also records the API ABI.
+        frame_observation = self._record_call_frame(
+            api_name=call.api_name,
+            argc=argc,
+            conv=conv,
+            argv=argv,
+            entry_sp=call.sp,
+            return_address=call.return_address,
+            call_pc=call.call_pc,
+            handler_result=rv,
+        )
+        if frame_observation is not None and dispatch_provenance_diagnostics.is_traced_api(call.api_name):
+            observation = dispatch_provenance_diagnostics.merge_observation(observation, frame_observation)
         event_context = (
             {"func_name": call.api_name, "_api_observation": observation} if observation is not None else None
         )
@@ -5426,6 +5519,20 @@ class WindowsEmulator(BinaryEmulator):
         call.frame.argc = argc
         call.frame.convention = conv
         call.frame.result = 1
+        # FX-006 diagnostics: the stub path also records the guessed ABI.
+        frame_observation = self._record_call_frame(
+            api_name=call.api_name,
+            argc=argc,
+            conv=conv,
+            argv=argv,
+            entry_sp=self.get_stack_ptr(),
+            return_address=call.return_address,
+            call_pc=call.call_pc,
+            handler_result=1,
+        )
+        event_context = None
+        if frame_observation is not None and dispatch_provenance_diagnostics.is_traced_api(call.api_name):
+            event_context = {"func_name": call.api_name, "_api_observation": frame_observation}
         self.log_api(
             call.call_pc,
             call.api_name,
@@ -5434,6 +5541,7 @@ class WindowsEmulator(BinaryEmulator):
             run=call.run,
             return_address=call.return_address,
             argv=argv,
+            event_context=event_context,
         )
         self.do_call_return(argc, call.return_address, 1, conv=conv)
         self._dispatch_control_return()
@@ -5934,9 +6042,22 @@ class WindowsEmulator(BinaryEmulator):
             pc = self.get_pc()
             address = pc if faulting_address is None else faulting_address
             exception = cpu_exceptions.memory_fault(pc, address, "read")
-        return self._dispatch_guest_exception(
+        handled = self._dispatch_guest_exception(
             exception, faulting_address, deferred_fault=deferred_fault, error=error
         )
+        # FX-006 diagnostics: record the dispatch outcome and the handler chain.
+        try:
+            self._dispatch_provenance.record_exception(
+                dispatch_provenance_diagnostics.exception_dispatch_observation(
+                    self,
+                    code=except_code,
+                    faulting_address=faulting_address,
+                    handled=handled,
+                )
+            )
+        except Exception:
+            logger.debug("dispatch diagnostic: exception dispatch record failed", exc_info=True)
+        return handled
 
     def continue_seh(self) -> None:
         """Reset the SEH repeat state after a legacy SEH return sentinel.
@@ -6742,11 +6863,83 @@ class WindowsEmulator(BinaryEmulator):
                 pc_offset=pc_offset,
                 stack=self.get_stack_trace(),
             )
+        # FX-006 diagnostics: record the exception offer (code and handler chain).
+        try:
+            self._dispatch_provenance.record_exception(
+                dispatch_provenance_diagnostics.exception_dispatch_observation(
+                    self,
+                    code=code,
+                    faulting_address=faulting_address,
+                    handled=None,
+                    handler=handler,
+                )
+            )
+        except Exception:
+            logger.debug("dispatch diagnostic: exception offer record failed", exc_info=True)
 
     @property
     def active_api_frame(self) -> GuestCallbackFrame | None:
         """The frame of the API call that the emulator runs, or None."""
         return self._active_api_frame
+
+    def get_dispatch_provenance(self) -> dict[str, Any]:
+        """Get the read-only FX-006 dispatch/stack provenance snapshot of the run."""
+        return self._dispatch_provenance.snapshot()
+
+    def _record_call_frame(
+        self,
+        *,
+        api_name: str | None,
+        argc: Any,
+        conv: Any,
+        argv: Any,
+        entry_sp: Any,
+        return_address: Any,
+        call_pc: Any,
+        handler_result: Any,
+    ) -> dict[str, Any] | None:
+        """Record one API call frame without changing the dispatch (FX-006)."""
+        try:
+            record = dispatch_provenance_diagnostics.call_frame_observation(
+                self,
+                api_name=api_name,
+                argc=argc,
+                conv=conv,
+                argv=argv,
+                entry_sp=entry_sp,
+                return_address=return_address,
+                call_pc=call_pc,
+                handler_result=handler_result,
+                detailed=dispatch_provenance_diagnostics.is_traced_api(api_name),
+            )
+            self._dispatch_provenance.record_api(record)
+            return record
+        except Exception:
+            logger.debug("dispatch diagnostic: call frame record failed", exc_info=True)
+            return None
+
+    def _record_api_return(self, call: _ApiCallState) -> None:
+        """Record the post-dispatch stack balance of one API call (FX-006)."""
+        try:
+            record = dispatch_provenance_diagnostics.api_return_observation(
+                self,
+                api_name=call.api_name,
+                argc=call.frame.argc,
+                conv=call.frame.convention,
+                entry_sp=call.sp,
+                return_address=call.return_address,
+                post_sp=self.get_stack_ptr(),
+                post_pc=self.get_pc(),
+                handler_result=call.frame.result,
+            )
+            self._dispatch_provenance.record_api_return(record)
+            if logger.isEnabledFor(logging.INFO):
+                logger.info(
+                    "dispatch-provenance-return %s",
+                    json.dumps(record, ensure_ascii=False, sort_keys=True),
+                )
+        except Exception:
+            logger.debug("dispatch diagnostic: API return record failed", exc_info=True)
 
     def exception_dispatcher(self):
         """Get the SEH dispatch module of the architecture."""

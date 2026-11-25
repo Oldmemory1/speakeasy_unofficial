@@ -20,6 +20,7 @@ from speakeasy.profiler_events import EventType
 from speakeasy.windows import (
     api_diagnostics,
     api_trace_diagnostics,
+    dispatch_provenance_diagnostics,
     fileman,
     module_trace_diagnostics,
     objman,
@@ -7489,10 +7490,38 @@ class Kernel32(ExceptionApis, api.ApiHandler):
         """
         dwExceptionCode, dwExceptionFlags, nNumberOfArguments, lpArguments = argv
         if not emu.config.exceptions.dispatch:
+            # FX-006 diagnostics: record the payload and the (empty) guest chain
+            # without changing the stub return value.
+            dispatch_provenance_diagnostics.attach_observation(
+                ctx,
+                lambda: dispatch_provenance_diagnostics.exception_raise_observation(
+                    emu,
+                    code=dwExceptionCode,
+                    flags=dwExceptionFlags,
+                    number_of_arguments=nNumberOfArguments,
+                    arguments_address=lpArguments,
+                    parameters=[],
+                    dispatch_enabled=False,
+                ),
+            )
             return None
 
         count = min(nNumberOfArguments, 15) if lpArguments else 0
         params = [self.read_ptr(lpArguments + emu.get_ptr_size() * i) for i in range(count)]
+        # FX-006 diagnostics: record the exception code/flags/parameters and the
+        # guest VEH/SEH/UEF snapshot at raise time. The dispatch below is unchanged.
+        dispatch_provenance_diagnostics.attach_observation(
+            ctx,
+            lambda: dispatch_provenance_diagnostics.exception_raise_observation(
+                emu,
+                code=dwExceptionCode,
+                flags=dwExceptionFlags,
+                number_of_arguments=nNumberOfArguments,
+                arguments_address=lpArguments,
+                parameters=params,
+                dispatch_enabled=True,
+            ),
+        )
         return emu.exception_dispatcher().raise_exception(emu, dwExceptionCode, dwExceptionFlags, params)
 
     @apihook("VerSetConditionMask", argc=4)
