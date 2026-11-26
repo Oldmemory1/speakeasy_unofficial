@@ -11,7 +11,7 @@ adds *evidence*, never behaviour.
 Observation contract
 --------------------
 * Every ``*_observation`` helper returns a JSON-safe ``dict`` with
-  ``kind="object_state_diagnostic"`` and ``schema_version=SCHEMA_VERSION``.
+  ``kind="object_state_diagnostic"`` and ``schema_version=OBJECT_STATE_SCHEMA_VERSION``.
 * ``attach_observation`` stores the dict under ``OBSERVATION_KEY`` in the
   existing ``ctx["_api_observation"]`` channel (reported as
   ``ApiEvent.observation`` and, for a handler that raises, merged into
@@ -46,12 +46,12 @@ from typing import Any
 
 logger = logging.getLogger(__name__)
 
-SCHEMA_VERSION = 1
+OBJECT_STATE_SCHEMA_VERSION = 1
 OBSERVATION_KIND = "object_state_diagnostic"
 OBSERVATION_KEY = "object_state"
 
 MAX_EXCEPTION_RECORDS = 8
-MAX_TEXT_CHARS = 128
+OBJECT_STATE_MAX_TEXT_CHARS = 128
 MAX_MAPS = 65536
 
 # Speakeasy writes the documented initialized-and-unlocked CRITICAL_SECTION
@@ -79,7 +79,7 @@ def _int_value(value: Any) -> int | None:
     return None
 
 
-def _bounded_text(value: Any, limit: int = MAX_TEXT_CHARS) -> str | None:
+def _bounded_text(value: Any, limit: int = OBJECT_STATE_MAX_TEXT_CHARS) -> str | None:
     if value is None:
         return None
     if isinstance(value, bytes):
@@ -311,7 +311,7 @@ def shgetmalloc_observation(
 
     return {
         "kind": OBSERVATION_KIND,
-        "schema_version": SCHEMA_VERSION,
+        "schema_version": OBJECT_STATE_SCHEMA_VERSION,
         "diagnostic": "shgetmalloc",
         "api": "shell32.SHGetMalloc",
         "pointer_size": ptr_size,
@@ -368,7 +368,7 @@ def critical_section_observation(
     classification = _classify_critical_section(before_state, requesting_thread_id)
     return {
         "kind": OBSERVATION_KIND,
-        "schema_version": SCHEMA_VERSION,
+        "schema_version": OBJECT_STATE_SCHEMA_VERSION,
         "diagnostic": "critical_section",
         "api": api_name,
         "address": hex_value(address),
@@ -396,7 +396,7 @@ def teb_exception_list_observation(emu: Any, max_records: int = MAX_EXCEPTION_RE
     """
     result: dict[str, Any] = {
         "kind": OBSERVATION_KIND,
-        "schema_version": SCHEMA_VERSION,
+        "schema_version": OBJECT_STATE_SCHEMA_VERSION,
         "diagnostic": "exception_list",
         "thread_id": None,
         "teb_address": None,
@@ -487,7 +487,7 @@ def window_object_observation(emu: Any, sessman: Any, hwnd: Any) -> dict[str, An
     handle = hwnd if isinstance(hwnd, int) else None
     result: dict[str, Any] = {
         "kind": OBSERVATION_KIND,
-        "schema_version": SCHEMA_VERSION,
+        "schema_version": OBJECT_STATE_SCHEMA_VERSION,
         "diagnostic": "window_object",
         "api": "user32.UpdateWindow",
         "hwnd": hex_value(handle),
@@ -586,6 +586,19 @@ def _merge_observation(existing: Any, observation: Mapping[str, Any]) -> dict[st
     return merged
 
 
+def _is_shared_no_context(ctx: Any) -> bool:
+    """
+    Return True for the API layer's shared per-call sentinel.
+
+    ``NO_CONTEXT`` is a dict subclass, so a diagnostic attachment that accepts
+    mapping contexts must skip it explicitly; otherwise evidence from a direct
+    handler call leaks into later calls that share the sentinel.
+    """
+    from speakeasy.winenv.api.api import NO_CONTEXT
+
+    return ctx is NO_CONTEXT
+
+
 def attach_observation(
     ctx: Any,
     observation_builder: Callable[[], dict[str, Any] | None] | dict[str, Any] | None,
@@ -598,9 +611,10 @@ def attach_observation(
     value, guest memory access or control flow.  On success the observation is
     stored under ``OBSERVATION_KEY`` in ``ctx["_api_observation"]`` (reported
     with the matching ``ApiEvent``; folded into ``ErrorInfo.diagnostics`` when
-    the handler raises) and written as one structured log line.
+    the handler raises) and written as one structured log line.  The shared
+    ``NO_CONTEXT`` sentinel is never written.
     """
-    if not isinstance(ctx, dict):
+    if not isinstance(ctx, dict) or _is_shared_no_context(ctx):
         return
     try:
         observation = observation_builder() if callable(observation_builder) else observation_builder
@@ -627,7 +641,7 @@ __all__ = [
     "MAX_EXCEPTION_RECORDS",
     "OBSERVATION_KEY",
     "OBSERVATION_KIND",
-    "SCHEMA_VERSION",
+    "OBJECT_STATE_SCHEMA_VERSION",
     "attach_observation",
     "critical_section_observation",
     "hex_value",

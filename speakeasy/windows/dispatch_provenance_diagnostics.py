@@ -11,7 +11,7 @@ those dicts to the existing public report fields (``ApiEvent.observation`` /
 Observation contract
 --------------------
 * Every helper returns a dict with ``kind="dispatch_provenance_diagnostic"`` and
-  ``schema_version=SCHEMA_VERSION``.
+  ``schema_version=DISPATCH_PROVENANCE_SCHEMA_VERSION``.
 * All guest reads are bounded (arguments, stack words, handler lists, sections,
   trace entries) and best effort: unreadable state is reported as
   ``available=False`` / ``mapped=False`` instead of propagating into a handler.
@@ -47,17 +47,17 @@ from speakeasy.windows import api_diagnostics
 
 logger = logging.getLogger(__name__)
 
-SCHEMA_VERSION = 1
+DISPATCH_PROVENANCE_SCHEMA_VERSION = 1
 OBSERVATION_KIND = "dispatch_provenance_diagnostic"
 
-MAX_ARGUMENTS = 16
-MAX_STACK_WORDS = 16
+DISPATCH_PROVENANCE_MAX_ARGUMENTS = 16
+DISPATCH_PROVENANCE_MAX_STACK_WORDS = 16
 MAX_HANDLERS = 32
-MAX_SECTIONS = 16
+DISPATCH_PROVENANCE_MAX_SECTIONS = 16
 MAX_TRACE_ENTRIES = 16
 MAX_ENTRY_FRAMES = 8
 MAX_GUARD_PAGES = 16
-MAX_TEXT_CHARS = 256
+DISPATCH_PROVENANCE_MAX_TEXT_CHARS = 256
 MAX_MARKER_CHARS = 240
 
 _FAULT_DESCRIPTIONS = (
@@ -121,7 +121,7 @@ def _int_value(value: Any) -> int | None:
     return None
 
 
-def _bounded_text(value: Any, limit: int = MAX_TEXT_CHARS) -> str | None:
+def _bounded_text(value: Any, limit: int = DISPATCH_PROVENANCE_MAX_TEXT_CHARS) -> str | None:
     if value is None:
         return None
     if isinstance(value, bytes):
@@ -458,7 +458,7 @@ def stack_probes(emu: Any, address: Any, offsets: tuple[int, ...] | None = None)
     if address_int is None:
         return []
     probes: list[dict[str, Any]] = []
-    for offset in list(offsets or _probe_offsets(emu))[: MAX_STACK_WORDS + 1]:
+    for offset in list(offsets or _probe_offsets(emu))[: DISPATCH_PROVENANCE_MAX_STACK_WORDS + 1]:
         probe = stack_word(emu, address_int + offset)
         probe["offset"] = offset
         probes.append(probe)
@@ -471,7 +471,7 @@ def _bounded_stack_words(emu: Any, address: Any, count: int) -> list[dict[str, A
     if address_int is None or ptr_size <= 0:
         return []
     words: list[dict[str, Any]] = []
-    for index in range(max(0, min(count, MAX_STACK_WORDS))):
+    for index in range(max(0, min(count, DISPATCH_PROVENANCE_MAX_STACK_WORDS))):
         word = stack_word(emu, address_int + index * ptr_size)
         word["index"] = index
         words.append(word)
@@ -482,9 +482,9 @@ def _argument_values(argv: Any) -> tuple[list[dict[str, Any]], bool]:
     raw = list(argv or ())
     entries = [
         {"index": index, "value": hex_value(_int_value(value))}
-        for index, value in enumerate(raw[:MAX_ARGUMENTS])
+        for index, value in enumerate(raw[:DISPATCH_PROVENANCE_MAX_ARGUMENTS])
     ]
-    return entries, len(raw) > MAX_ARGUMENTS
+    return entries, len(raw) > DISPATCH_PROVENANCE_MAX_ARGUMENTS
 
 
 def call_frame_observation(
@@ -512,7 +512,7 @@ def call_frame_observation(
     arguments, truncated = _argument_values(argv)
     record: dict[str, Any] = {
         "kind": OBSERVATION_KIND,
-        "schema_version": SCHEMA_VERSION,
+        "schema_version": DISPATCH_PROVENANCE_SCHEMA_VERSION,
         "diagnostic": "api_call_frame",
         "api": _bounded_text(api_name, 128),
         "architecture": arch,
@@ -530,7 +530,7 @@ def call_frame_observation(
         "stack_delta_bytes": delta,
         "expected_cleanup_bytes": cleanup,
         "expected_delta_bytes": expected_delta,
-        "caller_stack_words": _bounded_stack_words(emu, entry, MAX_STACK_WORDS) if detailed else [],
+        "caller_stack_words": _bounded_stack_words(emu, entry, DISPATCH_PROVENANCE_MAX_STACK_WORDS) if detailed else [],
         "stack_probes": stack_probes(emu, entry) if detailed else [],
     }
     return record
@@ -566,7 +566,7 @@ def api_return_observation(
         returned = pc == ret
     return {
         "kind": OBSERVATION_KIND,
-        "schema_version": SCHEMA_VERSION,
+        "schema_version": DISPATCH_PROVENANCE_SCHEMA_VERSION,
         "diagnostic": "api_return",
         "api": _bounded_text(api_name, 128),
         "architecture": _arch_name(emu),
@@ -637,15 +637,15 @@ def exception_raise_observation(
     raw_params = list(parameters or ())
     return {
         "kind": OBSERVATION_KIND,
-        "schema_version": SCHEMA_VERSION,
+        "schema_version": DISPATCH_PROVENANCE_SCHEMA_VERSION,
         "diagnostic": "raise_exception",
         "exception_code": hex_value(_int_value(code)),
         "exception_flags": hex_value(_int_value(flags)),
         "noncontinuable": bool(_int_value(flags) not in (None, 0)),
         "number_of_arguments": _int_value(number_of_arguments),
         "arguments_address": hex_value(_int_value(arguments_address)),
-        "parameters": [hex_value(_int_value(value)) for value in raw_params[:MAX_ARGUMENTS]],
-        "parameters_truncated": len(raw_params) > MAX_ARGUMENTS,
+        "parameters": [hex_value(_int_value(value)) for value in raw_params[:DISPATCH_PROVENANCE_MAX_ARGUMENTS]],
+        "parameters_truncated": len(raw_params) > DISPATCH_PROVENANCE_MAX_ARGUMENTS,
         "dispatch_enabled": bool(dispatch_enabled),
         "architecture": _arch_name(emu),
         "pointer_size": _ptr_size(emu) or None,
@@ -665,7 +665,7 @@ def exception_dispatch_observation(
     """Describe an exception that was offered to the guest handler chain."""
     return {
         "kind": OBSERVATION_KIND,
-        "schema_version": SCHEMA_VERSION,
+        "schema_version": DISPATCH_PROVENANCE_SCHEMA_VERSION,
         "diagnostic": "exception_dispatch",
         "exception_code": hex_value(_int_value(code)),
         "faulting_address": hex_value(_int_value(faulting_address)),
@@ -675,7 +675,9 @@ def exception_dispatch_observation(
         "pointer_size": _ptr_size(emu) or None,
         "guest_handlers": _guest_handler_snapshot(emu),
         "registers": _registers(emu),
-        "stack_words": _bounded_stack_words(emu, _safe_int_call(emu, "get_stack_ptr"), MAX_STACK_WORDS),
+        "stack_words": _bounded_stack_words(
+            emu, _safe_int_call(emu, "get_stack_ptr"), DISPATCH_PROVENANCE_MAX_STACK_WORDS
+        ),
     }
 
 
@@ -739,7 +741,7 @@ def entry_frame_observation(emu: Any, run: Any) -> dict[str, Any]:
     run_type = getattr(run, "type", None)
     return {
         "kind": OBSERVATION_KIND,
-        "schema_version": SCHEMA_VERSION,
+        "schema_version": DISPATCH_PROVENANCE_SCHEMA_VERSION,
         "diagnostic": "entry_frame",
         "run_type": _bounded_text(getattr(run_type, "value", run_type), 64),
         "run_name": _bounded_text(getattr(run, "name", None), 128),
@@ -760,7 +762,7 @@ def entry_frame_observation(emu: Any, run: Any) -> dict[str, Any]:
         },
         "guard_pages": _guard_pages(emu, base, top),
         "width_bits": _ptr_size(emu) * 8 or None,
-        "top_stack_words": _bounded_stack_words(emu, esp, MAX_STACK_WORDS),
+        "top_stack_words": _bounded_stack_words(emu, esp, DISPATCH_PROVENANCE_MAX_STACK_WORDS),
         "stack_probes": stack_probes(emu, esp),
         "entry_return_address": entry_return["value"],
         "entry_return_address_provenance": entry_return,
@@ -843,7 +845,7 @@ def fault_provenance(
     sections: list[dict[str, Any]] = []
     if module is not None:
         module_base = _int_value(getattr(module, "base", None))
-        for section in list(getattr(module, "sections", None) or [])[:MAX_SECTIONS]:
+        for section in list(getattr(module, "sections", None) or [])[:DISPATCH_PROVENANCE_MAX_SECTIONS]:
             section_va = _int_value(getattr(section, "virtual_address", None))
             section_size = _int_value(getattr(section, "virtual_size", None))
             perms = _int_value(getattr(section, "perms", None))
@@ -864,7 +866,7 @@ def fault_provenance(
             )
     return {
         "kind": OBSERVATION_KIND,
-        "schema_version": SCHEMA_VERSION,
+        "schema_version": DISPATCH_PROVENANCE_SCHEMA_VERSION,
         "diagnostic": "fault",
         "description": _bounded_text(description),
         "access_type": _bounded_text(access_type, 32),
@@ -895,8 +897,23 @@ def merge_observation(existing: Any, observation: dict[str, Any] | None) -> dict
     return observation
 
 
+def _is_shared_no_context(ctx: Any) -> bool:
+    """
+    Return True for the API layer's shared per-call sentinel.
+
+    ``NO_CONTEXT`` is a dict subclass, so a diagnostic attachment that accepts
+    mapping contexts must skip it explicitly; otherwise evidence from a direct
+    handler call leaks into later calls that share the sentinel.
+    """
+    from speakeasy.winenv.api.api import NO_CONTEXT
+
+    return ctx is NO_CONTEXT
+
+
 def attach_observation(ctx: Any, observation_builder: Any) -> None:
     """Attach one diagnostic observation without affecting handler behaviour."""
+    if _is_shared_no_context(ctx):
+        return
     try:
         observation = observation_builder() if callable(observation_builder) else observation_builder
         if not isinstance(observation, dict):
@@ -974,7 +991,7 @@ class DispatchProvenanceRecorder:
     def snapshot(self) -> dict[str, Any]:
         return {
             "kind": OBSERVATION_KIND,
-            "schema_version": SCHEMA_VERSION,
+            "schema_version": DISPATCH_PROVENANCE_SCHEMA_VERSION,
             "api_tail": list(self._api_tail),
             "last_api": self._last_api,
             "entry_frames": list(self._entry_frames),
@@ -1033,10 +1050,10 @@ def summary_marker(snapshot: Any) -> str | None:
 
 __all__ = [
     "DispatchProvenanceRecorder",
-    "MAX_ARGUMENTS",
+    "DISPATCH_PROVENANCE_MAX_ARGUMENTS",
     "MAX_TRACE_ENTRIES",
     "OBSERVATION_KIND",
-    "SCHEMA_VERSION",
+    "DISPATCH_PROVENANCE_SCHEMA_VERSION",
     "address_provenance",
     "api_return_observation",
     "attach_observation",

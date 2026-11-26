@@ -233,7 +233,7 @@ def _run_shellcode(config, asm: _X86Asm, *, api_calls, data_size: int = 64, data
 
 
 def test_module_exposes_explicit_read_only_interface() -> None:
-    assert diagnostics.SCHEMA_VERSION == 1
+    assert diagnostics.OBJECT_STATE_SCHEMA_VERSION == 1
     assert diagnostics.OBSERVATION_KIND == "object_state_diagnostic"
     assert diagnostics.OBSERVATION_KEY == OBSERVATION_KEY
     for name in (
