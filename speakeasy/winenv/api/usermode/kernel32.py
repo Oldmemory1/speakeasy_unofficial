@@ -22,6 +22,7 @@ from speakeasy.windows import (
     api_trace_diagnostics,
     dispatch_provenance_diagnostics,
     fileman,
+    get_module_handle_diagnostics,
     module_trace_diagnostics,
     object_state_diagnostics,
     objman,
@@ -3136,11 +3137,32 @@ class Kernel32(ExceptionApis, api.ApiHandler):
         (lpModuleName,) = argv
 
         cw = _char_width(self, ctx)
+
+        # FX-007 diagnostics: the requested name (or NULL), every lookup stage,
+        # the returned HMODULE and the LastError before/after. Read-only: the
+        # return value, module table and LastError semantics are unchanged.
+        observation = None
+        if ctx is not api.NO_CONTEXT:
+            observation = get_module_handle_diagnostics.start_get_module_handle(emu, ctx, argv, cw)
+            _set_observation(ctx, observation)
+
         rv = 0
 
         if not lpModuleName:
             proc = emu.get_current_process()
             rv = proc.base
+            _set_observation(
+                ctx,
+                get_module_handle_diagnostics.finish_get_module_handle(
+                    emu,
+                    ctx,
+                    observation,
+                    return_value=rv,
+                    lookup_kind="null_current_process",
+                    lookup_stage="current_process_base",
+                    matched_module=emu.get_module_by_handle(rv),
+                ),
+            )
         else:
             lib = self.read_mem_string(lpModuleName, cw)
             _set_arg_display(ctx, "lpModuleName", lib)
@@ -3152,7 +3174,22 @@ class Kernel32(ExceptionApis, api.ApiHandler):
                 elif not ntpath.splitext(path)[1]:
                     path += ".dll"
                 mods = [mod for mod in mods if mod.emu_path.lower() == path.lower()]
-                return mods[0].base if mods else 0
+                rv = mods[0].base if mods else 0
+                _set_observation(
+                    ctx,
+                    get_module_handle_diagnostics.finish_get_module_handle(
+                        emu,
+                        ctx,
+                        observation,
+                        return_value=rv,
+                        lookup_kind="path",
+                        lookup_stage="path_exact",
+                        matched_module=mods[0] if mods else None,
+                        normalized_path=path,
+                        miss_reason=None if mods else "path_not_loaded",
+                    ),
+                )
+                return rv
             sname, _ = os.path.splitext(lib)
             sname = winemu.normalize_dll_name(sname)
 
@@ -3160,18 +3197,39 @@ class Kernel32(ExceptionApis, api.ApiHandler):
             # both the emulated path and the loaded module name), then fall
             # back to the PEB-visible walk that Windows exposes to the guest.
             mod = emu.get_mod_by_name(sname)
+            matched_module = None
+            lookup_stage = "not_loaded"
             if mod is not None:
                 rv = mod.base
+                matched_module = mod
+                lookup_stage = "get_mod_by_name"
             else:
                 for mod in emu.get_peb_modules():
                     img = ntpath.basename(mod.emu_path)
                     fname, _ = os.path.splitext(img)
                     if fname.lower() == sname.lower():
                         rv = mod.base
+                        matched_module = mod
+                        lookup_stage = "peb_fallback"
                         break
 
             if not rv:
                 logger.info("GetModuleHandle: module %r is not loaded", lib)
+
+            _set_observation(
+                ctx,
+                get_module_handle_diagnostics.finish_get_module_handle(
+                    emu,
+                    ctx,
+                    observation,
+                    return_value=rv,
+                    lookup_kind="name",
+                    lookup_stage=lookup_stage,
+                    matched_module=matched_module,
+                    normalized_name=sname,
+                    miss_reason=None if rv else "name_not_loaded",
+                ),
+            )
 
         return rv
 
