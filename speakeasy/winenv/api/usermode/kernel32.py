@@ -10,6 +10,8 @@ import struct
 import zlib
 from typing import TYPE_CHECKING, Any
 
+import unicorn as uc
+
 import speakeasy.windows.common as winemu
 import speakeasy.winenv.arch as e_arch
 import speakeasy.winenv.defs.windows.kernel32 as k32defs
@@ -23,6 +25,7 @@ from speakeasy.windows import (
     dispatch_provenance_diagnostics,
     fileman,
     get_module_handle_diagnostics,
+    guest_callbacks,
     module_trace_diagnostics,
     object_state_diagnostics,
     objman,
@@ -809,6 +812,10 @@ class Kernel32(ExceptionApis, api.ApiHandler):
         HMODULE LoadLibrary(
             LPCTSTR lpLibFileName
         );
+
+        A NULL name returns 0 with ERROR_INVALID_PARAMETER. A non-NULL name is
+        read here, so an unmapped name page is an access violation at this API
+        call, not a later guest read of the same pointer.
         """
         (lpLibFileName,) = argv
         hmod = windefs.NULL
@@ -818,14 +825,37 @@ class Kernel32(ExceptionApis, api.ApiHandler):
         # before the loader may map a new (possibly synthetic) module.
         observation = module_trace_diagnostics.start_load_library(emu, ctx, argv, cw)
         _set_observation(ctx, observation)
-        if not lpLibFileName or not emu.is_address_valid(lpLibFileName):
+        if not lpLibFileName:
             emu.set_last_error(windefs.ERROR_INVALID_PARAMETER)
             _set_observation(
                 ctx,
                 module_trace_diagnostics.finish_load_library(emu, ctx, observation, return_value=hmod),
             )
             return hmod
-        req_lib = self.read_mem_string(lpLibFileName, cw)
+        try:
+            req_lib = self.read_mem_string(lpLibFileName, cw)
+        except uc.UcError as e:
+            # FX-010: the name page is unmapped. Windows reads the pointer in the
+            # loader, so this access violation belongs to the API call, not to a
+            # later guest read of the same pointer. A wildcard API hook in the
+            # outer pipeline catches a handler exception before the engine can
+            # convert it, so record the typed fault at the call site here and end
+            # the run before the guest can use the pointer.
+            kind, address, access_type, message = guest_callbacks.get_handler_fault(emu, e, emu.get_pc())
+            guest_callbacks.fail(
+                emu,
+                guest_callbacks.CallbackError(kind, address, access_type, message=message),
+            )
+            _set_observation(
+                ctx,
+                module_trace_diagnostics.finish_load_library(emu, ctx, observation, return_value=hmod),
+            )
+            if emu.active_api_frame is not None:
+                # The dispatched call ends here, so the caller receives no result.
+                return None
+            # A direct handler call keeps the legacy 0 result and LastError.
+            emu.set_last_error(windefs.ERROR_INVALID_PARAMETER)
+            return hmod
         lib = winemu.normalize_dll_name(req_lib)
         argv[0] = req_lib
 
