@@ -256,6 +256,21 @@ def _resolve_new_protection(base_protect: int, mm) -> int | None:
     return base_protect
 
 
+def _notify_guest_page_protection(emu: MemoryManager, start: int, end: int) -> None:
+    """
+    Tell the emulator that a guest API explicitly protected ``[start, end)``.
+
+    ``WindowsEmulator.note_guest_page_protection`` records the pages in the
+    image write-copy ledger. An explicit protection change is therefore
+    authoritative: a later write to a page whose protection the guest set is a
+    real protection fault, never an implicit image copy-on-write. Emulators
+    without the hook (a bare ``MemoryManager`` in unit tests) are unchanged.
+    """
+    hook = getattr(emu, "note_guest_page_protection", None)
+    if callable(hook):
+        hook(start, end)
+
+
 def apply_page_protection(
     emu: MemoryManager,
     lp_address: int,
@@ -333,6 +348,10 @@ def apply_page_protection(
 
     for run_start, run_end, perms, win_protect in runs:
         emu.mem_protect(run_start, run_end - run_start, perms, win_protect=win_protect)
+
+    # The guest now owns the protection of these pages; the image write-copy
+    # ledger must not treat a later write to them as a load-time image page.
+    _notify_guest_page_protection(emu, start, end)
 
     return PageProtectionResult(
         True,

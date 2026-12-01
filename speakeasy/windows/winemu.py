@@ -92,6 +92,10 @@ from speakeasy.windows.handles import (
     HANDLE_MASK,
     HandleTable,
 )
+from speakeasy.windows.image_write_copy import (
+    ImageWriteCopyLedger,
+    try_image_write_copy,
+)
 from speakeasy.windows.import_sentinel import (
     find_import_sentinel,
     import_probe_page_base,
@@ -754,6 +758,9 @@ class WindowsEmulator(BinaryEmulator):
         self.unhandled_exception_filter: int = 0
         self.function_tables: list[unwind.FunctionTable] = []
         self._seh_repeat: _SehRepeat = _SehRepeat()
+        # Pre-write bytes of image pages that were privately copied on write,
+        # and the pages whose protection a guest API explicitly changed.
+        self._image_write_copy: ImageWriteCopyLedger = ImageWriteCopyLedger()
 
         self.fs_addr: int = 0
         self.gs_addr: int = 0
@@ -5772,6 +5779,17 @@ class WindowsEmulator(BinaryEmulator):
         normally. Only when no guest handler takes over is the original
         ``invalid_protect_write`` error recorded (with PC/address/instruction
         and access_type preserved).
+
+        Two write paths deliberately do not fault:
+
+        * a resource-directory page becomes writable (the Windows unhandled
+          exception filter does the same for a resource write); and
+        * a load-time read-only executable image-section page (``.text``) is
+          privately copied by :mod:`speakeasy.windows.image_write_copy` so a
+          self-modifying guest continues on its private page. The store is
+          replayed here because Unicorn drops a store that a protection hook
+          handles. Explicit guest protection changes, page padding outside a
+          section, read-only data and other page classes keep the fault path.
         """
         guarded = address & ~(self.page_size - 1) in self.guard_pages
         if not guarded and size <= 8 and self._unprotect_resource_write(address):
@@ -5780,6 +5798,16 @@ class WindowsEmulator(BinaryEmulator):
             return True
         if not self.is_kernel_mode and guarded:
             return self._raise_protection_fault(address, "write")
+        if not self.is_kernel_mode and not self._should_stop_on_faults:
+            copy = try_image_write_copy(self, self._image_write_copy, address, size, value)
+            if copy.copied:
+                logger.debug(
+                    "image write-copy: made page 0x%x private and replayed a %d-byte store at 0x%x",
+                    copy.page,
+                    size,
+                    address,
+                )
+                return True
         if not self.is_kernel_mode and self._exceptions_dispatch_enabled():
             return self._defer_protected_fault("invalid_protect_write", "write", address)
 
@@ -5787,6 +5815,41 @@ class WindowsEmulator(BinaryEmulator):
         self._set_run_error(error)
         self.end_run_on_fault()
         return True
+
+    def note_guest_page_protection(self, start: int, end: int) -> None:
+        """
+        Record a guest protection request over ``[start, end)``.
+
+        :func:`speakeasy.windows.page_protection.apply_page_protection` calls
+        this optional hook after a successful ``VirtualProtect``,
+        ``VirtualProtectEx`` (current process) or ``ZwProtectVirtualMemory``
+        request. The image write-copy ledger treats those pages as guest-owned:
+        an explicit protection change is never bypassed by copy-on-write,
+        including a request that re-applies the load-time section value.
+
+        Args:
+            start: Page-aligned start of the protected range.
+            end: Exclusive end of the protected range.
+        """
+        self._image_write_copy.mark_guest_protection(start, end, self.page_size)
+
+    def get_image_write_copy_original(self, address: int) -> bytes | None:
+        """
+        Return the pre-write bytes of an image page privately copied on write.
+
+        Args:
+            address: Any address inside the page to inspect.
+
+        Returns:
+            The page bytes before the first guest write when the page was made
+            private by :func:`speakeasy.windows.image_write_copy.try_image_write_copy`;
+            ``None`` for every other page. This is a read-only query: it does
+            not change memory, protection or the ledger.
+        """
+        page_size = int(self.page_size or 0)
+        if page_size <= 0:
+            return None
+        return self._image_write_copy.original_bytes(address & ~(page_size - 1))
 
     def _handle_prot_read(self, emu, address, size, value):
         """Deliver a read from a mapped no-access page to the guest chain.
