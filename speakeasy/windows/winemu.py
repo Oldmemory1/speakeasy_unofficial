@@ -47,6 +47,7 @@ from speakeasy.windows import (
     guest_callbacks,
     handle_semantics,
     hardware_breakpoints,
+    import_dispatch,
     mapped_imports,
     message_loop_diagnostics,
     module_trace_diagnostics,
@@ -4387,6 +4388,13 @@ class WindowsEmulator(BinaryEmulator):
 
         if address == DEFERRED_DISPATCH_ADDR:
             if self._run_deferred_protected_fault():
+                # FX-009: the trampoline page is engine bookkeeping, not guest
+                # code. When the deferred fault ended the run (no guest handler
+                # took it), do not map the sentinel page and continue: let
+                # Unicorn raise so the run loop completes the run with the
+                # recorded fault instead of executing the page's zero bytes.
+                if self.end_requested:
+                    return False
                 # Map the reserved sentinel page before returning; otherwise
                 # Unicorn retries the handled fetch and raises UC_ERR_MAP.
                 self._map_reserved_range()
@@ -4396,10 +4404,18 @@ class WindowsEmulator(BinaryEmulator):
         if isinstance(self._native_exit, RunEnd) or self._pending_fault_stop is not None:
             return False
 
-        # An import sentinel dispatches to the implementation of the import.
-        impfunc = self.import_table.get(address)
-        if impfunc:
-            dll_name, func_name = impfunc
+        # FX-009: a fetch in the reserved sentinel range dispatches only on an
+        # exact import_table sentinel. An unregistered sentinel address stays a
+        # controlled invalid_fetch with the import-dispatch provenance that
+        # get_error_info attaches; the reserved page is never executed.
+        resolution = import_dispatch.resolve_reserved_fetch(
+            address,
+            self.import_table,
+            winemu.EMU_RESERVED,
+            winemu.EMU_RESERVED_END,
+            self.get_ptr_size(),
+        )
+        if resolution.dispatches and resolution.module is not None and resolution.function is not None:
             # The sentinel lives in the reserved range, which stays unmapped so
             # that a return to the return/exit hooks faults. Unicorn 2.1.4 only
             # accepts a handled UC_MEM_FETCH_UNMAPPED callback (return True)
@@ -4407,7 +4423,7 @@ class WindowsEmulator(BinaryEmulator):
             # uc_emu_start raises UC_ERR_MAP. Map it for the dispatch and let
             # the deferred-work hook unmap it again at the return address.
             self._map_reserved_range()
-            self.handle_import_func(dll_name, func_name)
+            self.handle_import_func(resolution.module, resolution.function)
             return True
 
         return self._raise_memory_fault(address, "fetch")
@@ -4791,6 +4807,29 @@ class WindowsEmulator(BinaryEmulator):
                 summary = f"{summary}; {marker}"
         except Exception:
             logger.debug("dispatch diagnostic: error diagnostics failed", exc_info=True)
+
+        # FX-009 diagnostics: a fetch in the reserved import-sentinel range
+        # records whether the address matched an import_table sentinel, which
+        # sentinel slot it overlapped and how large the table was. Read-only;
+        # a diagnostic failure must not affect the error report or dispatch.
+        try:
+            if access_type == "fetch":
+                observation = import_dispatch.sentinel_fetch_observation(
+                    address,
+                    self.import_table,
+                    winemu.EMU_RESERVED,
+                    winemu.EMU_RESERVED_END,
+                    self.get_ptr_size(),
+                )
+                if observation is not None:
+                    if not isinstance(diagnostics, dict):
+                        diagnostics = {
+                            "kind": api_trace_diagnostics.PROVENANCE_KIND,
+                            "schema_version": api_trace_diagnostics.SCHEMA_VERSION,
+                        }
+                    diagnostics["import_dispatch"] = observation
+        except Exception:
+            logger.debug("import dispatch diagnostic: error diagnostics failed", exc_info=True)
 
         logger.error(
             "0x%x: %s: Caught error: %s\n  summary: %s\n  instr: %s\n  regs: %s",
@@ -6414,6 +6453,18 @@ class WindowsEmulator(BinaryEmulator):
         there is no more work.
         """
         try:
+            # FX-009: the deferred-dispatch trampoline is engine bookkeeping,
+            # not guest code. When execution reaches it while a deferred
+            # protected fault is still pending (the mapped-sentinel-page path
+            # that skips _handle_invalid_fetch), consume the fault here so the
+            # page's zero bytes never run.
+            if addr == DEFERRED_DISPATCH_ADDR and self._deferred_protected_fault is not None:
+                self._run_deferred_protected_fault()
+                if self.end_requested:
+                    return False
+                self._unmap_reserved_range()
+                return True
+
             # Local deferred CPU-exception dispatch (interrupts that the x86 SEH
             # chain must see) is completed at the next instruction.
             if self.curr_exception_code:
