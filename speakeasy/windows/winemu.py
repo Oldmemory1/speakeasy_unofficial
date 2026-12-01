@@ -91,7 +91,11 @@ from speakeasy.windows.handles import (
     HANDLE_MASK,
     HandleTable,
 )
-from speakeasy.windows.import_sentinel import find_import_sentinel, import_probe_prefix
+from speakeasy.windows.import_sentinel import (
+    find_import_sentinel,
+    import_probe_page_base,
+    import_probe_prefix,
+)
 from speakeasy.windows.ioman import IoManager
 from speakeasy.windows.loaders import (
     LoadState,
@@ -789,6 +793,8 @@ class WindowsEmulator(BinaryEmulator):
         self._seh_deferred_fault: DeferredProtectedFault | None = None
         self._next_sentinel: int = winemu.IMPORT_HOOK_ADDR
         self.import_table: dict[int, tuple[str, str]] = {}
+        # FX-008: import-probe pages mapped for sentinel-derived data reads.
+        self._import_probe_pages: set[int] = set()
         self.global_data: dict[Any, Any] = {}
         self._api_trace_tail: list[dict[str, Any]] = []
         self._last_api_trace: dict[str, Any] | None = None
@@ -6326,7 +6332,36 @@ class WindowsEmulator(BinaryEmulator):
                     self.mem_write(sentinel, prefix)
             return True
 
+        # FX-008: a guest can derive a module base from import sentinel bytes
+        # and read the block that holds the sentinels but lies below the
+        # reserved range (for example 0xFEED0000 + 0x105). Serve those reads
+        # from the zero-filled import-probe page instead of reporting the
+        # synthetic address as an arbitrary unmapped read. Fetches and writes
+        # keep their normal dispatch/fault paths (FX-009).
+        probe_page = import_probe_page_base(
+            address,
+            winemu.EMU_RESERVED,
+            self.page_size,
+        )
+        if probe_page is not None:
+            self._map_import_probe_page(probe_page)
+            return True
+
         return self._raise_memory_fault(address, "read")
+
+    def _map_import_probe_page(self, page: int) -> None:
+        """Map one read-only, zero-filled import-probe page.
+
+        The page models the readable bytes of the synthetic module that an
+        import sentinel represents, so a sentinel-derived data read completes
+        with defined content. It is mapped like the reserved sentinel page
+        (engine-level, not a guest allocation); a write or fetch to it keeps
+        faulting through the normal access paths.
+        """
+        if page in self._import_probe_pages:
+            return
+        self.emu_eng.mem_map(page, self.page_size, perms=common.PERM_MEM_READ)
+        self._import_probe_pages.add(page)
 
     def _handle_prot_fetch(self, emu, address, size, value):
         """Handle a fetch from memory without execute permission."""
