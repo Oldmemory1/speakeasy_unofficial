@@ -31,6 +31,7 @@ from speakeasy.windows import (
     objman,
     page_trace_diagnostics,
     seh,
+    startupinfo_diagnostics,
     thread_context,
 )
 from speakeasy.windows.api_registry import module_name
@@ -4403,6 +4404,17 @@ class Kernel32(ExceptionApis, api.ApiHandler):
         cw = _char_width(self, ctx)
         si = self.k32types.STARTUPINFO(emu.get_ptr_size())
 
+        # FX-024 diagnostics: record the read-only lpStartupInfo provenance
+        # before the write. The handler's write, return value and control flow
+        # are unchanged; a diagnostic failure is swallowed inside the helper.
+        startup_record = startupinfo_diagnostics.begin_handler_call(
+            emu,
+            api_name=getattr(ctx, "func_name", None) or "kernel32.GetStartupInfo",
+            lp_startup_info=lpStartupInfo,
+            write_size=self.sizeof(si),
+        )
+        startupinfo_diagnostics.record_handler_call(emu, startup_record)
+
         # The desktop and title strings are written once per process and width
         proc = emu.get_current_process()
         ptrs = self.startup_info.get((proc, cw))
@@ -4422,7 +4434,19 @@ class Kernel32(ExceptionApis, api.ApiHandler):
         si.hStdOutput = 1
         si.hStdError = 2
 
-        self.mem_write(lpStartupInfo, self.get_bytes(si))
+        startup_payload = self.get_bytes(si)
+        self.mem_write(lpStartupInfo, startup_payload)
+        # FX-024 diagnostics: add the written STARTUPINFO summary and the
+        # post-write read-back to the same per-run record.
+        startupinfo_diagnostics.record_handler_call(
+            emu,
+            startupinfo_diagnostics.finish_handler_call(
+                emu,
+                startup_record,
+                startup_payload,
+                ctx=ctx,
+            ),
+        )
 
     @apihook("GetStdHandle", argc=1)
     def GetStdHandle(self, emu: "Win32Emulator", argv: list[int], ctx: api.ApiContext = api.NO_CONTEXT):

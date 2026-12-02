@@ -55,6 +55,7 @@ from speakeasy.windows import (
     seh,
     seh32,
     seh64,
+    startupinfo_diagnostics,
     thread_context,
     unwind,
 )
@@ -808,6 +809,8 @@ class WindowsEmulator(BinaryEmulator):
         self._last_api_trace: dict[str, Any] | None = None
         # FX-006 diagnostics: read-only dispatch/stack provenance of the current run.
         self._dispatch_provenance = dispatch_provenance_diagnostics.DispatchProvenanceRecorder()
+        # FX-024 diagnostics: read-only GetStartupInfo target/write records of the current run.
+        self._startupinfo_diagnostics = startupinfo_diagnostics.StartupInfoDiagnosticsRecorder()
         self.curr_exception_code: int = 0
         self._pending_cpu_exception: cpu_exceptions.CpuException | None = None
         self.restart_curr_run: bool = False
@@ -1383,6 +1386,9 @@ class WindowsEmulator(BinaryEmulator):
         # FX-006 diagnostics: the API/exception records are per run; the entry
         # frame history is kept so a report can cite the frame of its own run.
         self._dispatch_provenance.reset_run()
+        # FX-024 diagnostics: keep the GetStartupInfo records scoped to one run
+        # so an error report never cites an API call from a previous run.
+        self._startupinfo_diagnostics.reset_run()
         self.curr_mod = self.get_module_from_addr(run.start_addr)
         if self.profiler:
             self.profiler.add_run(run)
@@ -4761,6 +4767,15 @@ class WindowsEmulator(BinaryEmulator):
         try:
             last_api = getattr(self, "_last_api_trace", None)
             api_tail = getattr(self, "_api_trace_tail", None)
+            # FX-024 diagnostics: the current run's read-only GetStartupInfo
+            # target/write records. A diagnostic failure must not affect the
+            # error report or dispatch.
+            startupinfo = None
+            try:
+                startupinfo = self.get_startupinfo_diagnostics()
+            except Exception:
+                logger.debug("startupinfo diagnostic: snapshot unavailable", exc_info=True)
+                startupinfo = None
             diagnostics = api_trace_diagnostics.error_diagnostics(
                 self,
                 description=desc,
@@ -4770,6 +4785,7 @@ class WindowsEmulator(BinaryEmulator):
                 pc_module=pc_module,
                 last_api=last_api if isinstance(last_api, dict) else None,
                 api_tail=list(api_tail) if isinstance(api_tail, list) else None,
+                startupinfo=startupinfo if isinstance(startupinfo, dict) else None,
             )
             marker = api_trace_diagnostics.summary_marker(
                 desc,
@@ -4801,6 +4817,16 @@ class WindowsEmulator(BinaryEmulator):
                     "schema_version": api_trace_diagnostics.SCHEMA_VERSION,
                 }
             diagnostics["dispatch_provenance"] = payload
+            # FX-024 diagnostics: restate the recorded exception dispatch as a
+            # bounded disposition record (delivered/handled/exception_code/
+            # handler chain) and mark whether it matches this error's fault.
+            try:
+                diagnostics["seh_disposition"] = api_trace_diagnostics.seh_disposition(
+                    payload.get("last_exception"),
+                    fault_address=address,
+                )
+            except Exception:
+                logger.debug("seh disposition diagnostic: failed", exc_info=True)
             # The human-readable marker is only appended when this error has the
             # FX-006 signal (a guest exception offer or a traced API). Unrelated
             # error summaries keep their exact pre-FX-006 text; the structured
@@ -6328,6 +6354,38 @@ class WindowsEmulator(BinaryEmulator):
         """Save error as the error of the current run, if a run is active."""
         if self.curr_run is not None:
             self.curr_run.error = error
+
+    def record_startupinfo_diagnostic(self, record: dict[str, Any]) -> None:
+        """
+        Store one read-only GetStartupInfo diagnostic record for the current run.
+
+        The record is produced by ``windows.startupinfo_diagnostics`` and never
+        interpreted here. Malformed input is ignored; this method never raises
+        and never changes handler behaviour.
+        """
+        try:
+            self._startupinfo_diagnostics.record(record)
+        except Exception:
+            logger.debug("startupinfo diagnostic: record failed", exc_info=True)
+
+    def get_startupinfo_diagnostics(self) -> dict[str, Any]:
+        """
+        Return the bounded per-run GetStartupInfo diagnostic snapshot.
+
+        Read-only and exception-safe. The snapshot is empty before a run starts
+        or when the sample never called ``GetStartupInfo``.
+        """
+        try:
+            return self._startupinfo_diagnostics.snapshot()
+        except Exception:
+            logger.debug("startupinfo diagnostic: snapshot failed", exc_info=True)
+            return {
+                "kind": startupinfo_diagnostics.OBSERVATION_KIND,
+                "schema_version": startupinfo_diagnostics.STARTUPINFO_SCHEMA_VERSION,
+                "count": 0,
+                "last": None,
+                "records": [],
+            }
 
     def _end_run_on_hook_error(self, description: str, exception: Exception) -> bool:
         """Log the current exception, save it as the error of the run, and end the emulation."""

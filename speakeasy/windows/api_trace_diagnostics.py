@@ -387,6 +387,138 @@ def _fakeout_page(description: Any, address: Any) -> int | None:
     return address_int & ~0xFFF
 
 
+def _hex_int(value: Any) -> int | None:
+    """Parse an integer or a ``0x`` hex string; other inputs are not interpreted."""
+    if isinstance(value, bool):
+        return int(value)
+    if isinstance(value, int):
+        return value
+    if isinstance(value, str):
+        try:
+            return int(value, 16)
+        except ValueError:
+            return None
+    return None
+
+
+def register_provenance(
+    fault_registers: Any,
+    last_api: dict[str, Any] | None,
+) -> dict[str, Any]:
+    """
+    Relate the fault-time registers to the last API return snapshot (read-only).
+
+    The emulator records registers at the return of each API call (FX-016
+    provenance, carried by ``compact_trace``).  Comparing those values with the
+    fault registers tells whether a register still holds the value it had when
+    the last API returned or was changed by guest code afterwards.  An
+    instruction-level "last writer" trace is not recorded, so
+    ``last_write_instruction`` stays ``None`` with an explicit limitation
+    instead of a guess.
+    """
+    fault = fault_registers if isinstance(fault_registers, dict) else {}
+    api = last_api if isinstance(last_api, dict) else None
+    api_registers = api.get("registers") if isinstance(api, dict) else None
+    if not isinstance(api_registers, dict):
+        api_registers = None
+    records: dict[str, Any] = {}
+    for name, value in list(fault.items())[:MAX_ARGUMENTS]:
+        last_value = api_registers.get(name) if api_registers is not None else None
+        fault_int = _hex_int(value)
+        last_int = _hex_int(last_value)
+        changed: bool | None = None
+        if last_value is None or fault_int is None or last_int is None:
+            source = "unavailable"
+        else:
+            changed = fault_int != last_int
+            source = "changed_after_last_api_return" if changed else "last_api_return"
+        records[name] = {
+            "value": value,
+            "last_api_return_value": last_value,
+            "changed_since_last_api_return": changed,
+            "source": source,
+        }
+    return {
+        "kind": PROVENANCE_KIND,
+        "schema_version": SCHEMA_VERSION,
+        "registers": records,
+        "last_api": None
+        if api is None
+        else {
+            "api": api.get("api"),
+            "call_pc": api.get("call_pc"),
+            "handler_pc": api.get("handler_pc"),
+            "return_address": api.get("return_address"),
+            "registers": api_registers,
+        },
+        "last_write_instruction": None,
+        "last_write_instruction_available": False,
+        "limitation": (
+            "instruction-level register-write tracing is not recorded; "
+            "provenance is bounded to the last API return snapshot"
+        ),
+    }
+
+
+def seh_disposition(
+    last_exception: dict[str, Any] | None,
+    *,
+    fault_address: Any = None,
+) -> dict[str, Any]:
+    """
+    Summarize whether the recorded exception dispatch delivered the fault.
+
+    The dispatch provenance recorder stores ``handled``, the exception code and
+    the guest handler chain when an exception is offered.  This helper restates
+    those fields as a bounded disposition record and marks whether the recorded
+    faulting address matches the error address (``matches_error_fault``), so a
+    stale dispatch from an earlier fault is visible instead of being implied.
+    """
+    record = last_exception if isinstance(last_exception, dict) else None
+    if record is None:
+        return {
+            "kind": PROVENANCE_KIND,
+            "schema_version": SCHEMA_VERSION,
+            "delivered": False,
+            "handled": None,
+            "exception_code": None,
+            "faulting_address": None,
+            "seh_handler": None,
+            "seh_handler_chain": [],
+            "veh_handler_chain": [],
+            "unhandled_exception_filter": None,
+            "seh_available": None,
+            "handler_attribution": "unavailable",
+            "matches_error_fault": None,
+            "source": "unavailable",
+        }
+    guest_handlers = record.get("guest_handlers")
+    if not isinstance(guest_handlers, dict):
+        guest_handlers = {}
+    recorded_address = _hex_int(record.get("faulting_address"))
+    error_address = _hex_int(fault_address)
+    matches = None
+    if recorded_address is not None and error_address is not None:
+        matches = recorded_address == error_address
+    handler = record.get("handler")
+    return {
+        "kind": PROVENANCE_KIND,
+        "schema_version": SCHEMA_VERSION,
+        "delivered": True,
+        "handled": record.get("handled"),
+        "exception_code": record.get("exception_code"),
+        "faulting_address": record.get("faulting_address"),
+        "seh_handler": handler,
+        "seh_handler_chain": list(guest_handlers.get("seh") or [])[:MAX_ARGUMENTS],
+        "veh_handler_chain": list(guest_handlers.get("veh") or [])[:MAX_ARGUMENTS],
+        "unhandled_exception_filter": guest_handlers.get("unhandled_exception_filter"),
+        "seh_available": guest_handlers.get("seh_available"),
+        "handler_attribution": "recorded" if handler is not None else "not_recorded",
+        "matches_error_fault": matches,
+        "source": "dispatch_provenance.last_exception",
+    }
+
+
 def error_diagnostics(
     emu: Any,
     *,
@@ -397,8 +529,15 @@ def error_diagnostics(
     pc_module: Any,
     last_api: dict[str, Any] | None = None,
     api_tail: Iterable[dict[str, Any]] | None = None,
+    startupinfo: dict[str, Any] | None = None,
 ) -> dict[str, Any]:
-    """Collect fault-page, last-API and register evidence for an error report."""
+    """
+    Collect fault-page, last-API and register evidence for an error report.
+
+    ``startupinfo`` is an optional read-only snapshot of the current run's
+    ``GetStartupInfo`` records (FX-024).  It is attached verbatim when it is a
+    mapping; the diagnostic never interprets or rewrites it.
+    """
     address_int = _int_value(address)
     snapshot = guest_snapshot(emu)
     diagnostics: dict[str, Any] = {
@@ -416,7 +555,10 @@ def error_diagnostics(
         "stack_words": snapshot.get("stack_words", []),
         "last_api": last_api,
         "api_tail": list(api_tail or [])[-MAX_TAIL_ENTRIES:],
+        "register_provenance": register_provenance(snapshot.get("registers", {}), last_api),
     }
+    if isinstance(startupinfo, dict):
+        diagnostics["startupinfo"] = startupinfo
     fakeout = _fakeout_page(description, address_int)
     if fakeout is not None:
         diagnostics["fakeout"] = {
@@ -469,6 +611,9 @@ def compact_trace(provenance: dict[str, Any] | None) -> dict[str, Any] | None:
         "arguments": arguments,
         "return_value": provenance.get("return_value"),
         "last_error": provenance.get("last_error"),
+        # FX-024: the API-return register snapshot lets a later fault report
+        # relate the fault-time registers to the value the last API returned.
+        "registers": provenance.get("registers"),
     }
 
 
@@ -520,5 +665,7 @@ __all__ = [
     "observe_set_last_error",
     "observe_wait_for_single_object",
     "pointer_provenance",
+    "register_provenance",
+    "seh_disposition",
     "summary_marker",
 ]
