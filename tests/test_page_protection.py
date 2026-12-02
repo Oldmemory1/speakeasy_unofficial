@@ -959,13 +959,19 @@ def test_commit_changes_the_perms_of_the_region_in_the_memory_layout(config) -> 
         se.mem_write(code, body + b"\xc3")
         se.run_shellcode(code)
         base, commit_base = struct.unpack("<2I", se.mem_read(data, 8))
+        reserve = se.emu.get_reserve_map(base)
         report = se.get_report()
 
     assert commit_base == base
     run = report.runs[0]
     assert run.memory is not None
+    # FX-028: MEM_RESERVE creates a reservation without a host mapping. The
+    # report layout therefore holds only the committed page; the other three
+    # pages stay reserved and are not reported as a mapped region.
     [region] = [r for r in run.memory.layout if r.tag == "api.VirtualAlloc"]
-    assert (region.base, region.size, region.permissions) == (base, 4 * PAGE, "rw-")
+    assert (region.base, region.size, region.permissions) == (base, PAGE, "rw-")
+    assert reserve is not None
+    assert (reserve.base, reserve.size) == (base, 4 * PAGE)
 
 
 @pytest.mark.parametrize("fixture", ["dll_emu", "dll64_emu"])

@@ -2101,6 +2101,61 @@ class WindowsEmulator(BinaryEmulator):
             dep=dep,
         )
 
+    def mem_reserve(
+        self,
+        size: int,
+        base: int | None = None,
+        perms: int | None = None,
+        tag: str | None = None,
+        flags: int = 0,
+        *,
+        shared: bool = False,
+    ) -> int:
+        """
+        Reserve address space; see ``MemoryManager.mem_reserve`` for the contract.
+
+        A reservation itself creates no host mapping, but FX-025's explicit
+        ``limits.max_rss_mb`` still judges the requested size: an explicit cap
+        must end the run with ``memory_limit`` before a huge guest reservation
+        can be followed by commits or host growth. With the default 0 the
+        admission check is a no-op and the reservation is unchanged.
+        """
+        self._admit_memory_request(int(size))
+        return super().mem_reserve(size, base=base, perms=perms, tag=tag, flags=flags, shared=shared)
+
+    def mem_commit_reserved(
+        self,
+        base: int,
+        size: int,
+        perms: int,
+        tag: str | None = None,
+        flags: int = 0,
+        *,
+        shared: bool = False,
+        process: Any = None,
+        dep: bool = True,
+        image: bool = False,
+    ) -> int | None:
+        """
+        Commit a reserved range; see ``MemoryManager.mem_commit_reserved``.
+
+        A commit creates a host mapping for the committed subrange, so it takes
+        the same FX-025 explicit-cap admission check as ``mem_map``. The default
+        ``max_rss_mb=0`` keeps the inherited behaviour.
+        """
+        self._admit_memory_request(int(size))
+        return super().mem_commit_reserved(
+            base,
+            size,
+            perms,
+            tag=tag,
+            flags=flags,
+            shared=shared,
+            process=process,
+            dep=dep,
+            image=image,
+        )
+
     def _execute_runs(
         self,
         debugger: GdbServer | None = None,

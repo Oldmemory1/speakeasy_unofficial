@@ -19,7 +19,8 @@ class MemMap:
     Describe one allocation, such as a heap block, a pool block or an image.
 
     Allocations smaller than a page share a page block. ``block_base`` and ``block_size`` give the block
-    that holds the allocation.
+    that holds the allocation. A committed subrange of a ``VirtualAlloc`` reservation records the
+    reservation base in ``reservation_base``.
     """
 
     def __init__(
@@ -35,9 +36,16 @@ class MemMap:
         process=None,
         is_image=False,
         dep_exec=False,
+        reservation_base=None,
     ):
         self.base: int = base
         self.size: int = size
+
+        # For a page range committed inside a VirtualAlloc reservation, the
+        # base of the reservation that owns the range. ``None`` for ordinary
+        # allocations and for reservations themselves. VirtualFree uses it to
+        # find the committed pages of a reservation it releases.
+        self.reservation_base: int | None = reservation_base
 
         base_addr_tag = f".0x{base:x}"
         if tag and base_addr_tag not in tag:
@@ -504,6 +512,181 @@ class MemoryManager:
                 perms = common.PERM_MEM_RWX if r.prot is None else r.prot
                 return self.mem_map(r.size, base=r.base, perms=perms, tag=r.tag)
         return None
+
+    def mem_commit_reserved(
+        self,
+        base: int,
+        size: int,
+        perms: int,
+        tag: str | None = None,
+        flags: int = 0,
+        *,
+        shared: bool = False,
+        process: Any = None,
+        dep: bool = True,
+        image: bool = False,
+    ) -> int | None:
+        """
+        Commit a page range inside an existing reservation and map only that range.
+
+        The pages of a ``VirtualAlloc`` ``MEM_RESERVE`` range have no engine mapping. A later
+        ``MEM_COMMIT`` maps just the committed subrange; the rest of the reservation stays
+        uncommitted and unreadable. The caller applies the explicit ``limits.max_rss_mb`` admission
+        check before this method, so it does not duplicate it.
+
+        Args:
+            base: Requested commit base; rounded down to the page size.
+            size: Requested commit size; rounded up to the page size.
+            perms: Emulator permissions for the committed pages.
+            tag: Tag of the committed mapping (the ``VirtualAlloc`` tag).
+            flags: Win32 allocation protection, kept for the ``MemMap`` and the DEP rule.
+            shared: Whether the mapping is shared.
+            process: Owner process of the mapping.
+            dep: Apply the local DEP rule to ``perms``.
+            image: Mark the mapping as a PE image view.
+
+        Returns:
+            The page-aligned commit base, or ``None`` when the range is not fully inside one
+            reservation or overlaps an existing allocation.
+
+        Raises:
+            UcError: if the engine cannot map the commit range.
+        """
+        if int(size) <= 0:
+            return None
+        page_size = self.page_size
+        start = int(base) & ~(page_size - 1)
+        end = (int(base) + int(size) + page_size - 1) & ~(page_size - 1)
+        reserve = self.get_reserve_map(start)
+        if reserve is None or start < reserve.base or end > reserve.base + reserve.size:
+            return None
+        if any(m.base < end and start < m.base + m.size for m in self.maps):
+            return None
+
+        native_perms = self.get_native_perms(perms, dep=dep, image=image, flags=flags)
+        self.emu_eng.mem_map(start, end - start, perms=native_perms)
+        block_size = max(end - start, self.block_size)
+        mm = MemMap(
+            start,
+            end - start,
+            tag,
+            perms,
+            flags,
+            start,
+            block_size,
+            shared,
+            process,
+            is_image=image,
+            dep_exec=native_perms != perms,
+            reservation_base=reserve.base,
+        )
+        self.maps.append(mm)
+        self._hook_mem_map_dispatch(mm)
+        return start
+
+    def mem_decommit_reserved(self, base: int, size: int, tag_prefix: str) -> tuple[int, int] | None:
+        """
+        Return committed pages of a reservation to the reserved state.
+
+        The engine mapping of every committed page in the range is removed; a page that the caller
+        already decommitted is a no-op. The reservation itself stays and can be committed again.
+        The range must be inside one reservation whose tag starts with ``tag_prefix``, and every
+        committed page it touches must belong to that reservation.
+
+        Args:
+            base: Requested decommit base; rounded down to the page size.
+            size: Requested decommit size; rounded up to the page size.
+            tag_prefix: Tag prefix of the guest ``VirtualAlloc`` reservation.
+
+        Returns:
+            The page-aligned decommitted base and size, or ``None`` when the range is not in a
+            matching reservation or touches another allocation.
+        """
+        if int(size) <= 0:
+            return None
+        page_size = self.page_size
+        start = int(base) & ~(page_size - 1)
+        end = (int(base) + int(size) + page_size - 1) & ~(page_size - 1)
+        reserve = self.get_reserve_map(start)
+        if reserve is None or not (reserve.tag or "").startswith(tag_prefix):
+            return None
+        if start < reserve.base or end > reserve.base + reserve.size:
+            return None
+
+        overlapped = [m for m in self.maps if m.base < end and start < m.base + m.size]
+        # Validate before mutating: a normal allocation inside the range is not this reservation's.
+        if any(m.reservation_base != reserve.base for m in overlapped):
+            return None
+
+        for mm in overlapped:
+            lo = max(mm.base, start)
+            hi = min(mm.base + mm.size, end)
+            self.mem_unmap(lo, hi - lo)
+        for mm in overlapped:
+            self.maps.remove(mm)
+            if mm.base < start:
+                self._append_split_map(mm, mm.base, start)
+            if mm.base + mm.size > end:
+                self._append_split_map(mm, end, mm.base + mm.size)
+        return start, end - start
+
+    def mem_release_reserved(self, base: int, tag_prefix: str) -> tuple[int, int] | None:
+        """
+        Release a whole reservation created by ``VirtualAlloc``.
+
+        The committed pages of the reservation are unmapped and removed, and the reservation
+        bookkeeping is removed, so a later allocation can use the range again.
+
+        Args:
+            base: Reservation base; ``MEM_RELEASE`` requires the exact allocation base.
+            tag_prefix: Tag prefix of the guest ``VirtualAlloc`` reservation.
+
+        Returns:
+            The released base and size, or ``None`` when ``base`` is not a matching reservation
+            (or the base of its committed pages).
+        """
+        if int(base) != int(base) & ~(self.page_size - 1):
+            return None
+        target = int(base)
+        reservation = next(
+            (r for r in self.mem_reserves if r.base == target and (r.tag or "").startswith(tag_prefix)),
+            None,
+        )
+        committed = [m for m in self.maps if m.reservation_base == target]
+        if reservation is None and not committed:
+            return None
+
+        size = reservation.size if reservation is not None else 0
+        for mm in committed:
+            self.mem_unmap(mm.base, mm.size)
+            self.maps.remove(mm)
+            size = max(size, mm.base + mm.size - target)
+        self.mem_reserves = [
+            r
+            for r in self.mem_reserves
+            if not (r.base == target and (r.tag or "").startswith(tag_prefix))
+        ]
+        return target, size
+
+    def _append_split_map(self, original: MemMap, start: int, end: int) -> None:
+        """Add the part ``[start, end)`` of a decommitted map that stays committed."""
+        size = end - start
+        self.maps.append(
+            MemMap(
+                start,
+                size,
+                original.get_tag_without_address(),
+                original.prot,
+                original.flags,
+                start,
+                max(size, self.block_size),
+                original.shared,
+                original.process,
+                is_image=original.is_image,
+                dep_exec=original.dep_exec,
+                reservation_base=original.reservation_base,
+            )
+        )
 
     def get_mem_regions(self):
         """Get the mapped regions of the engine."""

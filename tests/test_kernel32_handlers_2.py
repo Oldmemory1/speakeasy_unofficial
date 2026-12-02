@@ -897,22 +897,28 @@ def test_init_once_execute_once_runs_the_init_function_once(base_config: dict[st
 
 def test_virtual_alloc_commit_in_a_reservation_applies_the_protection(emu: Speakeasy) -> None:
 
-    def permissions(address: int) -> int:
-        perms: int = next(p for start, end, p in emu.emu.get_mem_regions() if start <= address <= end)
-        return perms
+    def engine_perms(address: int) -> int | None:
+        return next((p for start, end, p in emu.emu.get_mem_regions() if start <= address <= end), None)
 
     base, _ = call(
         emu, "kernel32", "VirtualAlloc", [0, 0x100000, windefs.MEM_RESERVE, PAGE_PROTECTION_FLAGS.PAGE_NOACCESS]
     )
     assert base
-    assert permissions(base) == unicorn.UC_PROT_NONE
+    # FX-028: MEM_RESERVE creates a reservation without an engine/host mapping.
+    assert emu.emu.get_address_map(base) is None
+    assert engine_perms(base) is None
+    reserve = emu.emu.get_reserve_map(base)
+    assert reserve is not None
+    assert (reserve.base, reserve.size) == (base, 0x100000)
     committed, _ = call(
         emu, "kernel32", "VirtualAlloc", [base + 0x10, 0x4000, windefs.MEM_COMMIT, PAGE_PROTECTION_FLAGS.PAGE_READWRITE]
     )
     assert committed == base
     rw = unicorn.UC_PROT_READ | unicorn.UC_PROT_WRITE
-    assert [permissions(base + offset) for offset in (0, 0x3FFC, 0x4010)] == [rw, rw, rw]
-    assert permissions(base + 0x5000) == unicorn.UC_PROT_NONE
+    assert [engine_perms(base + offset) for offset in (0, 0x3FFC, 0x4010)] == [rw, rw, rw]
+    # The range ends at base+0x4010, so the last committed page starts at base+0x4000.
+    assert engine_perms(base + 0x5000) is None
+    assert emu.emu.get_reserve_map(base + 0x5000) is not None
 
 
 @pytest.mark.parametrize(

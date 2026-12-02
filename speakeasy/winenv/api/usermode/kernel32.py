@@ -78,6 +78,14 @@ logger = logging.getLogger(__name__)
 LANG_EN_US = 0x409
 NORM_IGNORECASE = 0x1
 MOVEFILE_REPLACE_EXISTING = 0x1
+
+# VirtualFree free types. ``flFreeType`` is a bit mask and the values are not
+# part of the shared Windows definitions module.
+MEM_DECOMMIT = 0x4000
+MEM_RELEASE = 0x8000
+# All VirtualAlloc/VirtualAllocEx allocations start with this tag prefix; a
+# reservation created by either API can be committed or released by the other.
+VIRTUAL_ALLOC_TAG_PREFIX = "api.VirtualAlloc"
 MOVEFILE_DELAY_UNTIL_REBOOT = 0x4
 
 DUPLICATE_CLOSE_SOURCE = 0x1
@@ -1471,6 +1479,130 @@ class Kernel32(ExceptionApis, api.ApiHandler):
         emu.protect_pages(base, end - base, perms, guard=bool(protect & PAGE_PROTECTION_FLAGS.PAGE_GUARD))
         return base
 
+    def _stash_virtual_alloc_result(self, emu, buf):
+        """
+        Put the new buffer in the x64 register-backup stack slot.
+
+        Some x64 samples read the allocation pointer from the stack slot that Windows leaves in the
+        register backup area. The fresh-allocation path did this before FX-028; reservations and
+        commits keep the same behaviour.
+        """
+        if emu.get_arch() == e_arch.ARCH_AMD64:
+            sp = emu.get_stack_ptr()
+            self.mem_write(sp + 8, buf.to_bytes(8, "little"))
+
+    def _commit_virtual_alloc_reservation(self, emu, lpAddress, dwSize, flAllocationType, flProtect, tag_prefix):
+        """
+        Commit a subrange of a guest VirtualAlloc reservation in the current process.
+
+        Args:
+            emu: Windows emulator of the current process.
+            lpAddress: Requested commit base.
+            dwSize: Requested commit size.
+            flAllocationType: ``MEM_COMMIT``/``MEM_RESERVE`` bit mask.
+            flProtect: Win32 page protection.
+            tag_prefix: Tag of the committed mapping.
+
+        Returns:
+            ``(handled, base)``. ``handled`` is False when the request is not a ``MEM_COMMIT`` of an
+            existing ``VirtualAlloc`` reservation; ``base`` is 0 when the commit failed and the
+            Win32 error is set.
+        """
+        reserve = emu.get_reserve_map(lpAddress) if lpAddress else None
+        if not (
+            reserve is not None
+            and reserve.tag
+            and reserve.tag.startswith(VIRTUAL_ALLOC_TAG_PREFIX)
+            and dwSize
+            and flAllocationType & windefs.MEM_COMMIT
+            and not flAllocationType & windefs.MEM_RESERVE
+        ):
+            return False, 0
+
+        emu_perms = self.win_perms_to_emu_perms(flProtect)
+        buf = emu.mem_commit_reserved(lpAddress, dwSize, emu_perms, tag=tag_prefix, flags=flProtect)
+        if not buf:
+            emu.set_last_error(windefs.ERROR_INVALID_ADDRESS)
+            return True, 0
+        if flProtect & PAGE_PROTECTION_FLAGS.PAGE_GUARD:
+            emu.set_guard_pages(buf, dwSize, emu_perms)
+        emu._set_dyn_code_hook(buf, dwSize)
+        self._stash_virtual_alloc_result(emu, buf)
+        return True, buf
+
+    def _virtual_alloc_pages(self, emu, lpAddress, dwSize, flAllocationType, flProtect, tag_prefix):
+        """
+        Reserve, commit, or allocate pages in the current process.
+
+        ``MEM_RESERVE`` without ``MEM_COMMIT`` creates a reservation without an engine mapping.
+        ``MEM_COMMIT`` inside such a reservation maps only the committed subrange. Every other
+        successful request keeps the existing full-mapping path.
+
+        Args:
+            emu: Windows emulator of the current process.
+            lpAddress: Requested base, or 0 to let the allocator choose.
+            dwSize: Requested size in bytes.
+            flAllocationType: ``MEM_COMMIT``/``MEM_RESERVE`` bit mask.
+            flProtect: Win32 page protection.
+            tag_prefix: Tag of the new mapping or reservation.
+
+        Returns:
+            ``(base, allocated)``. ``base`` is the page-aligned allocation base, or 0 on failure
+            with the Win32 error set. ``allocated`` is True when a new mapping or reservation was
+            created, so the caller records a ``MEM_ALLOC`` event.
+        """
+        # A commit in an allocation of the caller changes its pages in place. A reservation needs
+        # free memory, but VirtualFree leaves a freed allocation mapped, so a reservation can use
+        # it again.
+        mm = emu.get_address_map(lpAddress)
+        if mm and mm.tag and mm.tag.startswith(tag_prefix) and (mm.free or not flAllocationType & windefs.MEM_RESERVE):
+            mm.free = False
+            buf = lpAddress
+            if flAllocationType & windefs.MEM_COMMIT:
+                buf = self.commit_pages(emu, mm, lpAddress, dwSize, flProtect)
+            return buf, False
+
+        handled, buf = self._commit_virtual_alloc_reservation(
+            emu, lpAddress, dwSize, flAllocationType, flProtect, tag_prefix
+        )
+        if handled:
+            return buf, bool(buf)
+
+        if not dwSize:
+            return 0, False
+
+        if lpAddress:
+            test = lpAddress & 0xFFFFFFFFFFFFF000
+        else:
+            # This is an arbitrary base address and will be
+            # auto-adjusted by the memory manager
+            test = emu.virtual_mem_base
+        size = dwSize
+        try:
+            base, size = emu.get_valid_ranges(size, addr=test)
+        except OutOfMemoryError:
+            emu.set_last_error(windefs.ERROR_NOT_ENOUGH_MEMORY)
+            return 0, False
+        if lpAddress and base != test:
+            emu.set_last_error(windefs.ERROR_INVALID_ADDRESS)
+            return 0, False
+        while base and base & 0xFFF:
+            base, size = emu.get_valid_ranges(size, addr=test)
+            test += e_arch.PAGE_SIZE
+
+        emu_perms = self.win_perms_to_emu_perms(flProtect)
+        if flAllocationType & windefs.MEM_RESERVE and not flAllocationType & windefs.MEM_COMMIT:
+            buf = emu.mem_reserve(size, base=base, tag=tag_prefix, perms=emu_perms, flags=flProtect)
+            self._stash_virtual_alloc_result(emu, buf)
+            return buf, True
+
+        buf = self.mem_alloc(base=base, size=size, tag=tag_prefix, flags=flProtect, perms=emu_perms)
+        if flProtect & PAGE_PROTECTION_FLAGS.PAGE_GUARD:
+            emu.set_guard_pages(buf, size, emu_perms)
+        emu._set_dyn_code_hook(buf, size)
+        self._stash_virtual_alloc_result(emu, buf)
+        return buf, True
+
     @apihook("VirtualAlloc", argc=4)
     def VirtualAlloc(self, emu: "Win32Emulator", argv: list[int], ctx: api.ApiContext = api.NO_CONTEXT):
         """
@@ -1482,45 +1614,15 @@ class Kernel32(ExceptionApis, api.ApiHandler):
         );
         """
         lpAddress, dwSize, flAllocationType, flProtect = argv
-        buf = 0
         tag_prefix = "api.VirtualAlloc"
 
         prot_def = decode_flags(PAGE_PROTECTION_FLAGS, flProtect)
         ctx.args["flProtect"].display = "|".join(prot_def)
 
-        # A commit in an allocation of the caller changes its pages in place. A reservation needs free
-        # memory, but VirtualFree leaves a freed allocation mapped, so a reservation can use it again.
-        mm = emu.get_address_map(lpAddress)
-        if mm and mm.tag and mm.tag.startswith(tag_prefix) and (mm.free or not flAllocationType & windefs.MEM_RESERVE):
-            mm.free = False
-            buf = lpAddress
-            if flAllocationType & windefs.MEM_COMMIT:
-                buf = self.commit_pages(emu, mm, lpAddress, dwSize, flProtect)
-        elif dwSize:
-            if lpAddress:
-                test = lpAddress & 0xFFFFFFFFFFFFF000
-            else:
-                # This is an arbitrary base address and will be
-                # auto-adjusted by the memory manager
-                test = emu.virtual_mem_base
-            size = dwSize
-            try:
-                base, size = emu.get_valid_ranges(size, addr=test)
-            except OutOfMemoryError:
-                emu.set_last_error(windefs.ERROR_NOT_ENOUGH_MEMORY)
-                return 0
-            if lpAddress and base != test:
-                emu.set_last_error(windefs.ERROR_INVALID_ADDRESS)
-                return 0
-            while base and base & 0xFFF:
-                base, size = emu.get_valid_ranges(size, addr=test)
-                test += e_arch.PAGE_SIZE
-
-            emu_perms = self.win_perms_to_emu_perms(flProtect)
-            buf = self.mem_alloc(base=base, size=size, tag=tag_prefix, flags=flProtect, perms=emu_perms)
-            if flProtect & PAGE_PROTECTION_FLAGS.PAGE_GUARD:
-                emu.set_guard_pages(buf, size, emu_perms)
-
+        buf, allocated = self._virtual_alloc_pages(
+            emu, lpAddress, dwSize, flAllocationType, flProtect, tag_prefix
+        )
+        if allocated and buf:
             proc = emu.get_current_process()
             if proc:
                 self.record_process_event(
@@ -1529,20 +1631,8 @@ class Kernel32(ExceptionApis, api.ApiHandler):
                     base=buf,
                     size=dwSize,
                     type=flAllocationType,
-                    permissions=get_prot_string(emu_perms),
+                    permissions=get_prot_string(self.win_perms_to_emu_perms(flProtect)),
                 )
-
-            emu._set_dyn_code_hook(buf, size)
-
-            # In the wild, I noticed some x64 malware samples that
-            # will rely on the new buffer pointer being placed into the first
-            # location in the x64 register backup on the stack (performed by
-            # the Windows API). Let's do that here.
-            arch = emu.get_arch()
-            if arch == e_arch.ARCH_AMD64:
-                sp = emu.get_stack_ptr()
-                p = buf.to_bytes(8, "little")
-                self.mem_write(sp + 8, p)
 
         return buf
 
@@ -1632,46 +1722,67 @@ class Kernel32(ExceptionApis, api.ApiHandler):
             buf = lpAddress
             if flAllocationType & windefs.MEM_COMMIT:
                 buf = self.commit_pages(emu, mm, lpAddress, dwSize, flProtect)
-        elif dwSize:
-            if lpAddress:
-                test = lpAddress & 0xFFFFFFFFFFFFF000
-            else:
-                test = emu.virtual_mem_base
-            size = dwSize
-            try:
-                base, size = emu.get_valid_ranges(size, addr=test)
-            except OutOfMemoryError:
-                emu.set_last_error(windefs.ERROR_NOT_ENOUGH_MEMORY)
-                return 0
-            if lpAddress and base != test:
-                # All processes share one address space, so memory of the caller can take the range in another
-                # process. The allocation then moves, so that a process hollowing sample still writes its payload
-                # and resumes the target.
-                end = test + size
-                taken = [m for m in emu.get_mem_maps() if m.base < end and test < m.base + m.size]
-                if obj is emu.get_current_process() or any(m.process is obj for m in taken):
-                    emu.set_last_error(windefs.ERROR_INVALID_ADDRESS)
-                    return 0
-            while base and base & 0xFFF:
-                base, size = emu.get_valid_ranges(size, addr=test)
-                test += e_arch.PAGE_SIZE
+            return buf
 
-            emu_perms = self.win_perms_to_emu_perms(flProtect)
+        handled, buf = self._commit_virtual_alloc_reservation(
+            emu, lpAddress, dwSize, flAllocationType, flProtect, tag_prefix
+        )
+        if handled:
+            if buf:
+                self.record_process_event(
+                    obj,
+                    EventType.MEM_ALLOC,
+                    base=buf,
+                    size=dwSize,
+                    type=flAllocationType,
+                    permissions=get_prot_string(self.win_perms_to_emu_perms(flProtect)),
+                )
+            return buf
+
+        if not dwSize:
+            return buf
+
+        if lpAddress:
+            test = lpAddress & 0xFFFFFFFFFFFFF000
+        else:
+            test = emu.virtual_mem_base
+        size = dwSize
+        try:
+            base, size = emu.get_valid_ranges(size, addr=test)
+        except OutOfMemoryError:
+            emu.set_last_error(windefs.ERROR_NOT_ENOUGH_MEMORY)
+            return 0
+        if lpAddress and base != test:
+            # All processes share one address space, so memory of the caller can take the range in another
+            # process. The allocation then moves, so that a process hollowing sample still writes its payload
+            # and resumes the target.
+            end = test + size
+            taken = [m for m in emu.get_mem_maps() if m.base < end and test < m.base + m.size]
+            if obj is emu.get_current_process() or any(m.process is obj for m in taken):
+                emu.set_last_error(windefs.ERROR_INVALID_ADDRESS)
+                return 0
+        while base and base & 0xFFF:
+            base, size = emu.get_valid_ranges(size, addr=test)
+            test += e_arch.PAGE_SIZE
+
+        emu_perms = self.win_perms_to_emu_perms(flProtect)
+        if flAllocationType & windefs.MEM_RESERVE and not flAllocationType & windefs.MEM_COMMIT:
+            buf = emu.mem_reserve(size, base=base, tag=tag_prefix, perms=emu_perms, flags=flProtect)
+        else:
             buf = self.mem_alloc(base=base, size=size, tag=tag_prefix, flags=flProtect, perms=emu_perms, process=obj)
             if flProtect & PAGE_PROTECTION_FLAGS.PAGE_GUARD and obj is emu.get_current_process():
                 emu.set_guard_pages(buf, size, emu_perms)
             mm = emu.get_address_map(buf)
-
-            self.record_process_event(
-                obj,
-                EventType.MEM_ALLOC,
-                base=buf,
-                size=dwSize,
-                type=flAllocationType,
-                permissions=get_prot_string(emu_perms),
-            )
-
             emu._set_dyn_code_hook(buf, size)
+
+        self.record_process_event(
+            obj,
+            EventType.MEM_ALLOC,
+            base=buf,
+            size=dwSize,
+            type=flAllocationType,
+            permissions=get_prot_string(emu_perms),
+        )
 
         return buf
 
@@ -2251,11 +2362,34 @@ class Kernel32(ExceptionApis, api.ApiHandler):
             DWORD dwFreeType
         );
 
-        Speakeasy marks the region as free for the report, but does not unmap it, and always returns success.
+        Speakeasy releases a ``VirtualAlloc`` reservation (``MEM_RELEASE``/``MEM_DECOMMIT``) and
+        unmaps its committed pages. Other allocations are marked as free for the report without
+        unmapping, and the call always returns success.
         """
         rv = 0
 
         lpAddress, dwSize, dwFreeType = argv
+        if lpAddress and not dwSize and dwFreeType & MEM_RELEASE:
+            released = emu.mem_release_reserved(lpAddress, VIRTUAL_ALLOC_TAG_PREFIX)
+            if released is not None:
+                emu.clear_guard_pages(released[0], released[1])
+                proc = emu.get_current_process()
+                if proc:
+                    self.record_process_event(
+                        proc, EventType.MEM_FREE, base=released[0], size=released[1]
+                    )
+                return 1
+        if lpAddress and dwSize and dwFreeType & MEM_DECOMMIT:
+            decommitted = emu.mem_decommit_reserved(lpAddress, dwSize, VIRTUAL_ALLOC_TAG_PREFIX)
+            if decommitted is not None:
+                emu.clear_guard_pages(decommitted[0], decommitted[1])
+                proc = emu.get_current_process()
+                if proc:
+                    self.record_process_event(
+                        proc, EventType.MEM_FREE, base=decommitted[0], size=decommitted[1]
+                    )
+                return 1
+
         maps = emu.get_mem_maps()
         for m in maps:
             if m.base == lpAddress:
