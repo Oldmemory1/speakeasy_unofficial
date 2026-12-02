@@ -1433,6 +1433,7 @@
         "per_run_time_limit",
         "total_time_limit",
         "instruction_limit",
+        "memory_limit",
         "api_call_limit",
         "api_loop_limit",
         "unsupported_api",

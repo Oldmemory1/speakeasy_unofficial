@@ -228,6 +228,7 @@ def test_limit_error_types_name_their_limits_key():
         "api_calls": "api_call_limit",
         "api_loop_calls": "api_loop_limit",
         "instructions": "instruction_limit",
+        "max_rss_mb": "memory_limit",
     }
 
     assert set(error_types) == set(LimitsConfig.model_fields)

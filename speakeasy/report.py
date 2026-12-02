@@ -86,6 +86,7 @@ class ErrorType(str, Enum):
     PER_RUN_TIME_LIMIT = "per_run_time_limit"
     TOTAL_TIME_LIMIT = "total_time_limit"
     INSTRUCTION_LIMIT = "instruction_limit"
+    MEMORY_LIMIT = "memory_limit"
     API_CALL_LIMIT = "api_call_limit"
     API_LOOP_LIMIT = "api_loop_limit"
     UNSUPPORTED_API = "unsupported_api"

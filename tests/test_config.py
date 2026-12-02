@@ -43,7 +43,9 @@ def test_validation_rejects_null_for_an_emulation_group(data):
         SpeakeasyConfig.model_validate(data)
 
 
-@pytest.mark.parametrize("name", ["per_run_time", "total_time", "api_calls", "api_loop_calls", "instructions"])
+@pytest.mark.parametrize(
+    "name", ["per_run_time", "total_time", "api_calls", "api_loop_calls", "instructions", "max_rss_mb"]
+)
 def test_validation_rejects_a_negative_limit(name):
     assert getattr(SpeakeasyConfig.model_validate({"limits": {name: 0}}).limits, name) == 0
     with pytest.raises(ValidationError):

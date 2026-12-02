@@ -29,6 +29,7 @@ import speakeasy.windows.common as winemu
 import speakeasy.winenv.arch as _arch
 import speakeasy.winenv.defs.windows.windows as windefs
 from speakeasy import common
+from speakeasy import memory_monitor
 from speakeasy.binemu import BinaryEmulator
 from speakeasy.config import parse_start_time
 from speakeasy.errors import FileSystemEmuError, OutOfMemoryError, WindowsEmuError
@@ -676,6 +677,10 @@ class WindowsEmulator(BinaryEmulator):
     """
 
     _X64_EXEC_ADDR_MASK = (1 << 52) - 1
+    # FX-025: single mappings at or above this size are checked against the
+    # explicit RSS cap before they are mapped. Smaller mappings stay admitted;
+    # the RSS sampler bounds their accumulation.
+    _MEMORY_LIMIT_MIN_REQUEST_BYTES = 64 * 1024 * 1024
 
     _execution_budget: _ExecutionBudget | None = None
     peb_addr: int
@@ -797,6 +802,13 @@ class WindowsEmulator(BinaryEmulator):
         self._root_sample_sha256: str | None = None
         self._dyn_code_caller_pc: int | None = None
         self.instruction_budget_exhausted: bool = False
+        # FX-025: RSS telemetry and the explicit limits.max_rss_mb cap.
+        self._memory_monitor: memory_monitor.MemoryMonitor | None = None
+        self._memory_monitor_depth: int = 0
+        self._memory_limit_requested: bool = False
+        self.memory_telemetry: dict[str, Any] = memory_monitor.empty_telemetry(
+            int(getattr(self.config.limits, "max_rss_mb", 0) or 0)
+        )
         self.veh_registry: VectoredExceptionRegistry = VectoredExceptionRegistry()
         self._deferred_protected_fault: DeferredProtectedFault | None = None
         self._seh_deferred_fault: DeferredProtectedFault | None = None
@@ -1568,6 +1580,11 @@ class WindowsEmulator(BinaryEmulator):
 
         try:
             while not self.is_emu_complete and not self._run_completed:
+                # FX-025: a request from the RSS sampler that another thread's
+                # end_run could not deliver is applied here, in the run loop,
+                # so the memory limit cannot be lost between native exits.
+                if self._memory_limit_requested and not self.is_run_complete:
+                    self._stop_at_memory_limit()
                 if self.exit_event and self.exit_event.is_set():
                     self.emu_eng.stop()
                     return
@@ -1933,23 +1950,156 @@ class WindowsEmulator(BinaryEmulator):
         self._prepare_run_context(run)
 
         completed = True
-        if self.gdb_port is not None:
-            if self.gdb_host is None:
-                raise WindowsEmuError("A GDB bind host is required when gdb_port is set")
-            with GdbServer(self, self.gdb_port, self.gdb_host) as debugger:
-                debug_action = debugger.command_loop()
-                if debug_action.kill:
-                    completed = True
-                elif debug_action.detach:
-                    debugger.close()
-                    completed = self._execute_runs()
-                else:
-                    completed = self._execute_runs(debugger, debug_action)
-        else:
-            completed = self._execute_runs()
+        if self._memory_monitor_depth == 0:
+            # A nested start() from an API handler shares the outer monitor and
+            # must not clear a limit request of the running emulation.
+            self._memory_limit_requested = False
+        self._begin_memory_monitor()
+        try:
+            if self.gdb_port is not None:
+                if self.gdb_host is None:
+                    raise WindowsEmuError("A GDB bind host is required when gdb_port is set")
+                with GdbServer(self, self.gdb_port, self.gdb_host) as debugger:
+                    debug_action = debugger.command_loop()
+                    if debug_action.kill:
+                        completed = True
+                    elif debug_action.detach:
+                        debugger.close()
+                        completed = self._execute_runs()
+                    else:
+                        completed = self._execute_runs(debugger, debug_action)
+            else:
+                completed = self._execute_runs()
+        finally:
+            self._end_memory_monitor()
 
         if completed:
             self.on_emu_complete()
+
+    def _begin_memory_monitor(self) -> None:
+        """
+        Start the FX-025 RSS sampler for this run queue.
+
+        Nested ``start()`` calls, for example from ``call()`` inside an API handler,
+        share the monitor of the outer call; only the outermost end stops it.
+        """
+        if self._memory_monitor_depth == 0:
+            monitor = memory_monitor.MemoryMonitor(
+                max_rss_mb=int(getattr(self.config.limits, "max_rss_mb", 0) or 0),
+                on_limit=self._stop_at_memory_limit,
+            )
+            self._memory_monitor = monitor
+            monitor.start()
+        self._memory_monitor_depth += 1
+
+    def _end_memory_monitor(self) -> None:
+        """Stop the outermost RSS sampler and record its telemetry."""
+        if self._memory_monitor_depth == 0:
+            return
+        self._memory_monitor_depth -= 1
+        if self._memory_monitor_depth != 0:
+            return
+        monitor, self._memory_monitor = self._memory_monitor, None
+        if monitor is None:
+            return
+        monitor.stop()
+        snapshot = monitor.telemetry()
+        self.memory_telemetry = memory_monitor.merge_telemetry(
+            self.memory_telemetry,
+            snapshot,
+        )
+
+    def _stop_at_memory_limit(self) -> None:
+        """
+        End the current run with a ``memory_limit`` error.
+
+        The sampler thread calls this, so it only writes plain Python state and
+        calls ``end_run``; it does not read the PC, registers or memory of the
+        running Unicorn instance. ``_memory_limit_requested`` is the persistent
+        request that the run loop checks at each iteration: a single ``end_run``
+        from another thread can lose the race against an exit that the run loop
+        clears, but the flag cannot be lost. The run loop records the error of
+        the current run and stops the queue.
+        """
+        self._memory_limit_requested = True
+        if self._memory_monitor is not None:
+            self._memory_monitor.note_limit_hit()
+        run = self.curr_run
+        if run is not None and run.error is None and not self._run_completed:
+            run.error = ErrorInfo(type=ErrorType.MEMORY_LIMIT)
+        self.end_run(stop_emulation=True)
+        # end_run skips the Unicorn stop when the run loop already has a
+        # pending RunEnd. The guest may still be inside a long native call, so
+        # ask Unicorn to stop on every sampler tick until the run loop returns.
+        self.emu_eng.stop()
+
+    def _admit_memory_request(self, size: int) -> None:
+        """
+        Refuse a host mapping that the explicit ``limits.max_rss_mb`` cap cannot admit.
+
+        A single huge guest reservation (for example ``VirtualAlloc`` of tens
+        of gigabytes) is mapped by Unicorn before the next RSS sample or run
+        loop check, so a sampler-only limit cannot bound it: the guest writes
+        into the fresh mapping inside one native call. The emulator therefore
+        checks a large requested size against the half-cap stop threshold
+        before the mapping is made, records the persistent stop request and
+        raises ``MemoryLimitExceeded`` so the mapping never happens. Small
+        internal and guest mappings stay admitted; the RSS sampler bounds the
+        accumulation of many small mappings. With the default ``max_rss_mb=0``
+        this method does nothing.
+        """
+        limit_mb = int(getattr(self.config.limits, "max_rss_mb", 0) or 0)
+        if limit_mb <= 0:
+            return
+        if int(size) < self._MEMORY_LIMIT_MIN_REQUEST_BYTES:
+            return
+        if self.curr_run is None or self._run_completed or self.is_emu_complete:
+            return
+        rss_kib = memory_monitor.read_process_rss_kib()
+        if rss_kib is None:
+            return
+        threshold_kib = limit_mb * 1024 * memory_monitor.STOP_FRACTION
+        requested_kib = (int(size) + 1023) // 1024
+        if rss_kib >= threshold_kib or requested_kib >= threshold_kib - rss_kib:
+            self._stop_at_memory_limit()
+            raise memory_monitor.MemoryLimitExceeded(
+                "limits.max_rss_mb="
+                f"{limit_mb} cannot admit a {int(size)} byte mapping at "
+                f"{rss_kib} KiB RSS"
+            )
+
+    def mem_map(
+        self,
+        size: int,
+        base: int | None = None,
+        perms: int = common.PERM_MEM_RWX,
+        tag: str | None = None,
+        flags: int = 0,
+        *,
+        shared: bool = False,
+        process: Any = None,
+        image: bool = False,
+        dep: bool = True,
+    ) -> int:
+        """Map memory; see ``MemoryManager.mem_map`` for the full contract.
+
+        FX-025 adds one pre-check: when ``limits.max_rss_mb`` is set, a single
+        mapping larger than the remaining explicit memory budget ends the run
+        with ``memory_limit`` instead of mapping. The default 0 keeps the
+        inherited behaviour exactly.
+        """
+        self._admit_memory_request(int(size))
+        return super().mem_map(
+            size,
+            base=base,
+            perms=perms,
+            tag=tag,
+            flags=flags,
+            shared=shared,
+            process=process,
+            image=image,
+            dep=dep,
+        )
 
     def _execute_runs(
         self,
@@ -5427,6 +5577,18 @@ class WindowsEmulator(BinaryEmulator):
         else:
             try:
                 rv = self.api.call_api_func(impl.module, impl.func, argv, ctx=ctx)
+            except memory_monitor.MemoryLimitExceeded as exc:
+                # FX-025: the explicit memory cap refused a mapping. The
+                # handler never returns a fabricated result; the run ends with
+                # the memory_limit error and the persistent stop request.
+                self._memory_limit_requested = True
+                error = self.get_error_info(
+                    ErrorType.MEMORY_LIMIT,
+                    self.get_pc(),
+                    message=str(exc),
+                )
+                self.end_run(error)
+                return False
             except Exception as e:
                 if self._should_stop_on_faults:
                     # _execute_runs reports the fault to the debugger before it ends the run.

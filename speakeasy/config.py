@@ -797,6 +797,14 @@ class LimitsConfig(BaseModel):
     instructions: int = Field(
         default=0, ge=0, description="Limit of the instructions of each run. 0 disables the limit."
     )
+    max_rss_mb: int = Field(
+        default=0,
+        ge=0,
+        description="Limit of the resident memory of the emulator process, in MiB."
+        " The emulator samples the RSS of its process; when the RSS reaches half of the limit, the current run"
+        " ends with a memory_limit error, so that the peak stays below the limit. 0 disables the limit and keeps"
+        " the RSS telemetry. User mode only.",
+    )
 
 
 class RunsConfig(BaseModel):
